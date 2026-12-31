@@ -10,6 +10,30 @@
  *
  * A function that the backend cannot translate yet makes the compilation fail
  * (ja_why), so its node stays interpreted.
+ *
+ * The interface of a module.  Node bits are passed as i32.
+ *   export f        (eng, node, base) -> node
+ *       uintptr_t f(struct engine *eng, uintptr_t node, uintptr_t base).
+ *       node is the D_JIT node, base the stack pointer of the evaluator at
+ *       its entry (JR_BASE).  The evaluator has written its state to eng.  f
+ *       returns the node to continue with at top, after it has written
+ *       stack_ptr, bump_ptr, bump_end, and glob_slice to eng.
+ *   import env.memory   the memory of the runtime
+ *   import env.h0       tag_t jit_wasm_eval(struct engine *eng, tag_t n)
+ *       JH_JIT_EVALA: evaluate n, and return the head of the result with
+ *       its spine pushed on the evaluator stack, as L_evala does.
+ *   import env.h1       tag_t jit_wasm_alloc1(struct engine *eng, tag_t r0)
+ *       JH_ALLOC1_SLOW: return a new cell; it can collect garbage.  r0 is
+ *       R0, which the native helper keeps; the module keeps it in a local.
+ *   import env.h2       void jit_wasm_raise(struct engine *eng, int k)
+ *       JH_STACKERR (k = 0), JH_DIV0 (1), JH_OVF (2).  It does not return.
+ *   import env.table    the table of the C functions of the runtime, only
+ *       in a module that calls one (JI_CCALL_CALL, call_indirect).
+ * Before each call of a helper and before each return, f writes stack_ptr,
+ * bump_ptr, bump_end, and glob_slice to eng; after a call it reads them
+ * again.  No other register is read again: at a call that can collect
+ * garbage, only unboxed values live in locals (the dump build of jit.c
+ * checks this, see jwd_gc_live).
  */
 
 /* Note [The WebAssembly JIT]
