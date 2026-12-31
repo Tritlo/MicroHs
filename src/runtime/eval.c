@@ -14362,7 +14362,9 @@ evali(struct engine *eng, NODEPTR an)
         RET;                    /* a partial application */
       if (!eng->in_js_callback || eng->jit_depth >= JIT_WASM_MAX_DEPTH) {
         eng->num_jit_orig++;
-        n = jd->jd_orig;        /* outside the scope: the original graph */
+        /* Outside the scope: the original graph.  A stub of a mutually
+         * recursive group (jc_mkstub) has none; it forwards to reference 0. */
+        n = is_NIL(jd->jd_orig) ? jd->jd_refs[0] : jd->jd_orig;
         goto top;
       }
       eng->num_jit_calls++;
