@@ -28,6 +28,9 @@ w :: Int -> Int
 w u = body x
   where !x = bang + u
 
+g :: Int -> Int
+g !_ = body 0
+
 main = do
   let !a = 1+2
   print a
@@ -42,3 +45,6 @@ main = do
   strict "let, constructor" (evaluate (let !(Just _) = (Nothing :: Maybe Int) in body 0))
   strict "where" (evaluate (w 0))
   strict "do let" (do { let { !x = bang }; _ <- evaluate (body 0); return x })
+  strict "argument" (evaluate (g bang))
+  strict "lambda" (evaluate ((\ !_ -> body 0) bang))
+  strict "case" (evaluate (case bang of !_ -> body 0))

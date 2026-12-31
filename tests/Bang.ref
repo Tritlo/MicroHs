@@ -10,3 +10,6 @@ let, unused: forced
 let, constructor: forced
 where: forced
 do let: forced
+argument: forced
+lambda: forced
+case: forced

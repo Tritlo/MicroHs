@@ -565,8 +565,10 @@ dsLazy (ps, sub, rhs) =
       lazy :: (Int, [EBind], [Exp]) -> EPat -> ((Int, [EBind], [Exp]), EPat)
       lazy s@(n, bs, is) ap =
         case ap of
-          ELazy False p'@(EVar i) | not (isDummyIdent i)        -- XXX !_ doesn't work
+          ELazy False p'@(EVar i) | not (isDummyIdent i)
                                   -> ((n, bs, Var i : is), p')
+          ELazy False (EVar _)    -> ((n+1, bs, Var v : is), EVar v)   -- !_ needs a variable to evaluate
+            where v = mkIdent ("!" ++ show n)
           ELazy False p'          -> lazy (n, bs, is) p'        -- ignore ! on non-variables for now
           ELazy True  p'          -> ((n+1, b:bs, is), EVar v)
             where v = mkIdent ("~" ++ show n)
