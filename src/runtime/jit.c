@@ -157,7 +157,13 @@ enum jc_cond {
  * imm2 of a load or store is the width of what it accesses, in bytes and
  * negative for a load that sign extends, as imm of JI_LOADM: the size of a
  * NODEPTR, or of a pointer-sized word of the runtime, or jc_vwidth of the
- * payload of a value node.  The backends of the 64-bit machines do not need it. */
+ * payload of a value node.  imm2 of an integer operation (JI_ADD .. JI_SARI,
+ * JI_MOVW) or a conversion (JI_SCVTF, JI_UCVTF, JI_FCVTZS) that computes with
+ * an Int (or a Word or a Char) is the size of an Int, see jc_iwidth, else 0
+ * for the whole register.  A machine with an Int that is smaller than a
+ * register keeps it sign extended, as jc_literal makes it; then the
+ * comparisons and the signed division and remainder need no width, and have
+ * none.  The backends of the 64-bit machines do not need the widths. */
 enum jc_iop {
   JI_LABEL,                     /* the label imm is here */
   JI_LI,                        /* a := imm64 */
@@ -1364,7 +1370,7 @@ static const char *const jc_hname[] = {
   B(ARITH2_IMM)                 /* R0 := R0 op imm, for the primitive a */ \
   B(ARITH2)                     /* R0 := lhs op rhs, for the primitive a; division uses l1 l2 l3 */ \
   B(ARITH1)                     /* R0 := op R0, for the primitive a; JU_TO_INT uses l1 l2 */ \
-  B(TO_INT_SLOW)                /* cold stub for JU_TO_INT out-of-range/NaN/Inf; l1=ovf, l2=done */ \
+  B(TO_INT_SLOW)                /* cold stub for JU_TO_INT out-of-range/NaN/Inf; l1=ovf, l2=done, a=result type */ \
   B(CCALL)                      /* R0 := direct C call to ffi_entry imm; RNF abort stub at l1 */ \
   B(RNF_ABORT)                  /* cold stub: enter T_IO_PERFORMIO via L_jit_evala to trigger rnf_abort */ \
   B(ARR_READ)                   /* R0=ioarray*, reg/cstack=idx; (bounds-check -> l1 if WANT_BOUNDSCHECK); push array[idx] */ \
@@ -2739,6 +2745,7 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
       jc_stub_l(JB_LABEL, lslow);
       struct jc_block *sb = jc_emit_to(&jc_cg.stubs, JB_TO_INT_SLOW);
       sb->ty = p.ty2;
+      sb->a = p.ty;
       sb->l1 = lovf;
       sb->l2 = ldone;
       jc_stub_l(JB_LABEL, lovf);
@@ -3915,6 +3922,20 @@ jc_vwidth(int ty)
   }
 }
 
+/* The width of an integer operation on values of type ty, for imm2. */
+static int
+jc_iwidth(int ty)
+{
+  return ty == JT_INT ? (int)sizeof(value_t) : 0;
+}
+
+/* Set imm2 of the last instruction, its width. */
+static void
+jc_width(int w)
+{
+  jc_insns[jc_ninsns - 1].imm2 = w;
+}
+
 /* Store the unboxed value in R0, of type ty, as a value node at off(rb).
  * An Int has its tag in a register, the others use T2. */
 static void
@@ -4325,6 +4346,7 @@ jc_expand(struct jc_block *b)
         I_ADDI(JR_R0, JR_R0, (int)b->imm);
       else
         jc_i(JI_SUBI, JR_R0, JR_R0, 0, (int)((uint64_t)0 - b->imm));
+      jc_width(jc_iwidth(ty));
       break;
     case JI_SUB:
       if (b->imm == 0)
@@ -4333,13 +4355,16 @@ jc_expand(struct jc_block *b)
         jc_i(JI_SUBI, JR_R0, JR_R0, 0, (int)b->imm);
       else
         I_ADDI(JR_R0, JR_R0, (int)((uint64_t)0 - b->imm));
+      jc_width(jc_iwidth(ty));
       break;
     case JI_SHL:
     case JI_SHR:
     case JI_SAR: {
       int sh = (int)(b->imm & 63);
-      if (sh > 0)
+      if (sh > 0) {
         jc_i(p.code == JI_SHL ? JI_SHLI : p.code == JI_SHR ? JI_SHRI : JI_SARI, JR_R0, JR_R0, 0, sh);
+        jc_width(jc_iwidth(ty));
+      }
       break;
     }
     default:
@@ -4362,6 +4387,7 @@ jc_expand(struct jc_block *b)
     }
     if (p.cls == JP_ARITH2 && (ty == JT_INT || ty == JT_INT64)) {
       I_OP3(p.code, JR_R0, lhs, rhs);
+      jc_width(jc_iwidth(ty));
     } else if (p.cls == JP_ARITH2) {
       jc_if(JI_FMOVTO, ty, JF_0, lhs, 0);
       jc_if(JI_FMOVTO, ty, JF_1, rhs, 0);
@@ -4377,7 +4403,7 @@ jc_expand(struct jc_block *b)
         if (b->l2 >= 0) {
           jc_i(JI_CMNI, rhs, 0, 0, 1);
           I_BCOND(JC_NE, b->l3);
-          jc_li(JR_T1, (uint64_t)1 << 63, "minBound");
+          jc_li(JR_T1, ty == JT_INT ? (uint64_t)(int64_t)VALUE_MIN : (uint64_t)1 << 63, "minBound");
           I_CMP(lhs, JR_T1);
           I_BCOND(JC_EQ, b->l2);
           I_LABEL(b->l3);
@@ -4397,13 +4423,17 @@ jc_expand(struct jc_block *b)
         break;
       case JD_UQUOT:
         I_OP3(JI_UDIV, JR_R0, lhs, rhs);
+        jc_width(jc_iwidth(ty));
         break;
       default:
 #if defined(__x86_64__)
         I_OP3(JI_UREM, JR_R0, lhs, rhs);
+        jc_width(jc_iwidth(ty));
 #else
         I_OP3(JI_UDIV, JR_T1, lhs, rhs);
+        jc_width(jc_iwidth(ty));
         jc_i4(JI_MSUB, JR_R0, JR_T1, rhs, lhs);
+        jc_width(jc_iwidth(ty));
 #endif
         break;
       }
@@ -4415,6 +4445,7 @@ jc_expand(struct jc_block *b)
     switch (p.code) {
     case JU_INT:
       I_OP2(p.code2, JR_R0, JR_R0);
+      jc_width(jc_iwidth(jc_prim_arg_ty((enum node_tag)a, p, 0)));
       break;
     case JU_FP1:
       jc_if(JI_FMOVTO, ty, JF_0, JR_R0, 0);
@@ -4424,6 +4455,7 @@ jc_expand(struct jc_block *b)
     case JU_FROM_SIGNED:
     case JU_FROM_UNSIGNED:
       jc_if(p.code == JU_FROM_SIGNED ? JI_SCVTF : JI_UCVTF, ty, JF_0, JR_R0, 0);
+      jc_width(jc_iwidth(jc_prim_arg_ty((enum node_tag)a, p, 0)));
       jc_if(JI_FMOVFROM, ty, JR_R0, JF_0, 0);
       break;
     case JU_TO_INT: {
@@ -4434,6 +4466,7 @@ jc_expand(struct jc_block *b)
       I_CMPI(JR_T0, is_flt ? 190 : 1086);
       I_BCOND(JC_HS, b->l1);
       jc_if(JI_FCVTZS, p.ty2, JR_R0, JF_0, 0);
+      jc_width(jc_iwidth(p.ty));
       I_LABEL(b->l2);
       break;
     }
@@ -4444,6 +4477,7 @@ jc_expand(struct jc_block *b)
       break;
     case JU_FROM_FLT:
       I_OP2(JI_MOVW, JR_R0, JR_R0);
+      jc_width(jc_iwidth(p.ty));
       break;
     default:                    /* JU_CAST: no code */
       break;
@@ -4473,6 +4507,7 @@ jc_expand(struct jc_block *b)
     I_OP3(JI_SHL, JR_R0, JR_R0, JR_T0);
     I_OP3(JI_XOR, JR_R0, JR_R0, JR_T1);
     I_OP3(JI_SUB, JR_R0, JR_R0, JR_T1);
+    jc_width(jc_iwidth(a));
     I_B(b->l2);
     break;
   }
