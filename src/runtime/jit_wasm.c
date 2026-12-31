@@ -128,19 +128,946 @@ ja_text(const struct jc_insn *i, char *buf, size_t size)
   }
 }
 
+/*****************************************************************************/
+/* The module. */
+
+/* A growing byte buffer, in the memory of the compilation (jc_alloc). */
+struct ja_buf { uint8_t *p; int n, cap; };
+
+static void
+jb_need(struct ja_buf *b, int k)
+{
+  if (b->n + k <= b->cap)
+    return;
+  int cap = b->cap ? 2 * b->cap : 256;
+  while (cap < b->n + k)
+    cap *= 2;
+  uint8_t *p = jc_alloc((size_t)cap);
+  if (b->n)
+    memcpy(p, b->p, (size_t)b->n);
+  b->p = p;
+  b->cap = cap;
+}
+
+static void
+jb_byte(struct ja_buf *b, int x)
+{
+  jb_need(b, 1);
+  b->p[b->n++] = (uint8_t)x;
+}
+
+static void
+jb_bytes(struct ja_buf *b, const void *q, int k)
+{
+  jb_need(b, k);
+  memcpy(b->p + b->n, q, (size_t)k);
+  b->n += k;
+}
+
+static void
+jb_u32(struct ja_buf *b, uint32_t v)
+{
+  do {
+    uint8_t x = v & 0x7f;
+    v >>= 7;
+    jb_byte(b, v ? x | 0x80 : x);
+  } while (v);
+}
+
+static void
+jb_s64(struct ja_buf *b, int64_t v)
+{
+  for (;;) {
+    uint8_t x = v & 0x7f;
+    v >>= 7;                    /* arithmetic shift */
+    if ((v == 0 && !(x & 0x40)) || (v == -1 && (x & 0x40))) {
+      jb_byte(b, x);
+      return;
+    }
+    jb_byte(b, x | 0x80);
+  }
+}
+
+/* A section: its id, and its contents with their size first. */
+static void
+jb_section(struct ja_buf *m, int id, const struct ja_buf *c)
+{
+  jb_byte(m, id);
+  jb_u32(m, (uint32_t)c->n);
+  jb_bytes(m, c->p, c->n);
+}
+
+static void
+jb_name(struct ja_buf *b, const char *s)
+{
+  jb_u32(b, (uint32_t)strlen(s));
+  jb_bytes(b, s, (int)strlen(s));
+}
+
+/* Opcodes of WebAssembly. */
+enum {
+  W_UNREACHABLE = 0x00, W_BLOCK = 0x02, W_LOOP = 0x03, W_IF = 0x04, W_END = 0x0b,
+  W_BR = 0x0c, W_BR_IF = 0x0d, W_BR_TABLE = 0x0e, W_RETURN = 0x0f, W_CALL = 0x10,
+  W_LOCAL_GET = 0x20, W_LOCAL_SET = 0x21, W_LOCAL_TEE = 0x22,
+  W_I32_LOAD = 0x28, W_I64_LOAD = 0x29,
+  W_I64_LOAD8_S = 0x30, W_I64_LOAD8_U = 0x31, W_I64_LOAD16_S = 0x32, W_I64_LOAD16_U = 0x33,
+  W_I64_LOAD32_S = 0x34, W_I64_LOAD32_U = 0x35,
+  W_I32_STORE = 0x36, W_I64_STORE = 0x37, W_I64_STORE8 = 0x3c, W_I64_STORE16 = 0x3d, W_I64_STORE32 = 0x3e,
+  W_I32_CONST = 0x41, W_I64_CONST = 0x42,
+  W_I32_EQZ = 0x45, W_I32_AND = 0x71, W_I32_SHR_U = 0x76, W_I32_CLZ = 0x67, W_I32_CTZ = 0x68, W_I32_POPCNT = 0x69,
+  W_I64_EQ = 0x51, W_I64_NE = 0x52, W_I64_LT_S = 0x53, W_I64_LT_U = 0x54, W_I64_GT_S = 0x55,
+  W_I64_GT_U = 0x56, W_I64_LE_S = 0x57, W_I64_LE_U = 0x58, W_I64_GE_S = 0x59, W_I64_GE_U = 0x5a,
+  W_F64_EQ = 0x61, W_F64_NE = 0x62, W_F64_LT = 0x63, W_F64_GT = 0x64, W_F64_LE = 0x65, W_F64_GE = 0x66,
+  W_I64_CLZ = 0x79, W_I64_CTZ = 0x7a, W_I64_POPCNT = 0x7b,
+  W_I64_ADD = 0x7c, W_I64_SUB = 0x7d, W_I64_MUL = 0x7e, W_I64_DIV_S = 0x7f, W_I64_DIV_U = 0x80,
+  W_I64_REM_S = 0x81, W_I64_REM_U = 0x82, W_I64_AND = 0x83, W_I64_OR = 0x84, W_I64_XOR = 0x85,
+  W_I64_SHL = 0x86, W_I64_SHR_S = 0x87, W_I64_SHR_U = 0x88,
+  W_F32_NEG = 0x8c, W_F32_CEIL = 0x8d, W_F32_FLOOR = 0x8e, W_F32_TRUNC = 0x8f, W_F32_NEAREST = 0x90,
+  W_F32_ADD = 0x92, W_F32_SUB = 0x93, W_F32_MUL = 0x94, W_F32_DIV = 0x95,
+  W_F64_NEG = 0x9a, W_F64_CEIL = 0x9b, W_F64_FLOOR = 0x9c, W_F64_TRUNC = 0x9d, W_F64_NEAREST = 0x9e,
+  W_F64_ADD = 0xa0, W_F64_SUB = 0xa1, W_F64_MUL = 0xa2, W_F64_DIV = 0xa3,
+  W_I32_WRAP_I64 = 0xa7, W_I64_EXTEND_I32_S = 0xac, W_I64_EXTEND_I32_U = 0xad,
+  W_F32_CONVERT_I32_S = 0xb2, W_F32_CONVERT_I32_U = 0xb3, W_F32_CONVERT_I64_S = 0xb4, W_F32_CONVERT_I64_U = 0xb5,
+  W_F32_DEMOTE_F64 = 0xb6,
+  W_F64_CONVERT_I32_S = 0xb7, W_F64_CONVERT_I32_U = 0xb8, W_F64_CONVERT_I64_S = 0xb9, W_F64_CONVERT_I64_U = 0xba,
+  W_F64_PROMOTE_F32 = 0xbb, W_I32_REINTERPRET_F32 = 0xbc, W_I64_REINTERPRET_F64 = 0xbd,
+  W_F32_REINTERPRET_I32 = 0xbe, W_F64_REINTERPRET_I64 = 0xbf, W_I64_EXTEND32_S = 0xc4,
+  W_PREFIX_FC = 0xfc,
+  WT_I32 = 0x7f, WT_I64 = 0x7e, WT_F32 = 0x7d, WT_F64 = 0x7c, WT_VOID = 0x40,
+};
+
+/* The helpers that a module imports, in the order of eval.c (new_jit_raw_try). */
+enum { JW_EVAL, JW_ALLOC1, JW_RAISE, JW_NHELPERS };
+
+/* The locals of the function: the parameters, a 64-bit local for each register
+ * (an Int and a node pointer are kept in the low 32 bits, an Int sign extended),
+ * the operands of the last compare, a local for each depth of the C stack,
+ * the number of the basic block to go to, and the floating point registers. */
+enum {
+  JL_ENG, JL_NODE, JL_BASE,     /* the parameters */
+  JL_REG,                       /* + enum jc_reg */
+  JL_CA = JL_REG + JR_NUM, JL_CB,
+  JL_CSTK,                      /* + depth */
+};
+
+/* The state of the translation of a function. */
+static struct {
+  struct ja_buf code;           /* the body of the function */
+  int nbb;                      /* the number of basic blocks */
+  int *bb_of_label;             /* the basic block that starts at a label */
+  int *bb_first;                /* the first instruction of a basic block */
+  int *bb_depth;                /* the C-stack depth at the start of a basic block, or -1 if it cannot be reached */
+  int maxdepth;                 /* the most entries on the C stack */
+  int l_pc, l_fd, l_fs;         /* the locals after the C stack: the block to go to, F (f64 x 4), F (f32 x 2) */
+  int cmpk;                     /* what the last compare compared: 0 nothing, 1 integers, 2 floating point */
+} jw;
+
+static NORETURN void
+ja_decline(const char *why)
+{
+  ja_why = why;
+  MHS_LONGJMP(jc_failed, 2);
+}
+
+#define C(x)        jb_byte(&jw.code, (x))
+#define GET(l)      do { C(W_LOCAL_GET); jb_u32(&jw.code, (uint32_t)(l)); } while (0)
+#define SET(l)      do { C(W_LOCAL_SET); jb_u32(&jw.code, (uint32_t)(l)); } while (0)
+#define TEE(l)      do { C(W_LOCAL_TEE); jb_u32(&jw.code, (uint32_t)(l)); } while (0)
+#define GETR(r)     GET(JL_REG + (r))
+#define SETR(r)     SET(JL_REG + (r))
+#define I32(v)      do { C(W_I32_CONST); jb_s64(&jw.code, (int32_t)(v)); } while (0)
+#define I64(v)      do { C(W_I64_CONST); jb_s64(&jw.code, (int64_t)(v)); } while (0)
+#define MEMARG(off) do { jb_u32(&jw.code, 0); jb_u32(&jw.code, (uint32_t)(off)); } while (0)
+
+/* Push the address [r + off] (an i32) and return the offset for the memarg. */
+static int
+ja_addr(int r, int off)
+{
+  GETR(r);
+  C(W_I32_WRAP_I64);
+  if (off < 0) {
+    I32(off);
+    C(0x6a);                    /* i32.add */
+    return 0;
+  }
+  return off;
+}
+
+/* a := [b + off], of width w (negative: sign extend). */
+static void
+ja_load(int a, int b, int off, int w)
+{
+  int k;
+  switch (w) {
+  case 8: k = W_I64_LOAD; break;
+  case 4: k = W_I64_LOAD32_U; break;
+  case -4: k = W_I64_LOAD32_S; break;
+  case 2: k = W_I64_LOAD16_U; break;
+  case -2: k = W_I64_LOAD16_S; break;
+  case 1: k = W_I64_LOAD8_U; break;
+  case -1: k = W_I64_LOAD8_S; break;
+  default: ja_decline("load width");
+  }
+  off = ja_addr(b, off);
+  C(k);
+  MEMARG(off);
+  SETR(a);
+}
+
+/* [b + off] := a, of width w. */
+static void
+ja_store(int a, int b, int off, int w)
+{
+  int k;
+  switch (w < 0 ? -w : w) {
+  case 8: k = W_I64_STORE; break;
+  case 4: k = W_I64_STORE32; break;
+  case 2: k = W_I64_STORE16; break;
+  case 1: k = W_I64_STORE8; break;
+  default: ja_decline("store width");
+  }
+  off = ja_addr(b, off);
+  GETR(a);
+  C(k);
+  MEMARG(off);
+}
+
+/* The 32-bit fields of the engine that compiled code keeps in registers. */
+static void
+ja_load32(int r, int off, bool sign)
+{
+  GET(JL_ENG);
+  C(W_I32_LOAD);
+  MEMARG(off);
+  C(sign ? W_I64_EXTEND_I32_S : W_I64_EXTEND_I32_U);
+  SETR(r);
+}
+
+static void
+ja_store32(int r, int off)
+{
+  GET(JL_ENG);
+  GETR(r);
+  C(W_I32_WRAP_I64);
+  C(W_I32_STORE);
+  MEMARG(off);
+}
+
+/* Read the registers of the evaluator from eng, after a call of a helper. */
+static void
+ja_load_state(void)
+{
+  ja_load32(JR_STK, (int)offsetof(struct engine, stack_ptr), false);
+  ja_load32(JR_BUMP, (int)offsetof(struct engine, bump_ptr), false);
+  ja_load32(JR_BEND, (int)offsetof(struct engine, bump_end), false);
+  ja_load32(JR_SLICE, (int)offsetof(struct engine, glob_slice), true);
+}
+
+/* Write them to eng, before a call of a helper and before a return. */
+static void
+ja_save_state(void)
+{
+  ja_store32(JR_STK, (int)offsetof(struct engine, stack_ptr));
+  ja_store32(JR_BUMP, (int)offsetof(struct engine, bump_ptr));
+  ja_store32(JR_BEND, (int)offsetof(struct engine, bump_end));
+  ja_store32(JR_SLICE, (int)offsetof(struct engine, glob_slice));
+}
+
+/* Return to the evaluator, which continues at top with R0. */
+static void
+ja_return(void)
+{
+  ja_save_state();
+  GETR(JR_R0);
+  C(W_I32_WRAP_I64);
+  C(W_RETURN);
+}
+
+/* A jump, conditional if cond, from basic block j to the label l.  Forward to
+ * a later block it is a br out of the blocks; to this block or an earlier one
+ * it sets the block to go to, and goes round the dispatch loop. */
+static void
+ja_jump(int j, int l, bool cond)
+{
+  int k = jw.bb_of_label[l];
+  if (k < 0)
+    ja_decline("missing label");
+  if (k > j) {
+    C(cond ? W_BR_IF : W_BR);
+    jb_u32(&jw.code, (uint32_t)(k - j - 1));
+    return;
+  }
+  int loop = jw.nbb - 1 - j;    /* the depth of the dispatch loop */
+  if (cond) {
+    C(W_IF);
+    C(WT_VOID);
+    loop++;
+  }
+  I32(k);
+  SET(jw.l_pc);
+  C(W_BR);
+  jb_u32(&jw.code, (uint32_t)loop);
+  if (cond)
+    C(W_END);
+}
+
+/* Push the condition c of the last compare, an i32. */
+static void
+ja_cond_value(int c)
+{
+  static const uint8_t iops[] = {
+    [JC_EQ] = W_I64_EQ, [JC_NE] = W_I64_NE, [JC_LT] = W_I64_LT_S, [JC_LE] = W_I64_LE_S,
+    [JC_GT] = W_I64_GT_S, [JC_GE] = W_I64_GE_S, [JC_LO] = W_I64_LT_U, [JC_LS] = W_I64_LE_U,
+    [JC_HI] = W_I64_GT_U, [JC_HS] = W_I64_GE_U,
+  };
+  static const uint8_t fops[] = {
+    [JC_FEQ - JC_FEQ] = W_F64_EQ, [JC_FNE - JC_FEQ] = W_F64_NE, [JC_FLT - JC_FEQ] = W_F64_LT,
+    [JC_FLE - JC_FEQ] = W_F64_LE, [JC_FGT - JC_FEQ] = W_F64_GT, [JC_FGE - JC_FEQ] = W_F64_GE,
+  };
+  if (c < JC_FEQ) {
+    if (jw.cmpk != 1)
+      ja_decline(jw.cmpk ? "an integer branch after a floating point compare" : "a branch on flags from before a label");
+    GET(JL_CA);
+    GET(JL_CB);
+    C(iops[c]);
+  } else {
+    if (jw.cmpk != 2)
+      ja_decline(jw.cmpk ? "a floating point branch after an integer compare" : "a branch on flags from before a label");
+    GET(jw.l_fd + 2);
+    GET(jw.l_fd + 3);
+    C(fops[c - JC_FEQ]);
+  }
+}
+
+/* After an integer operation on an Int that is smaller than a register, keep
+ * the result sign extended. */
+static void
+ja_width(int w)
+{
+  if (w == 4)
+    C(W_I64_EXTEND32_S);
+}
+
+/* Push register r; for an unsigned operation on a 32-bit Int, zero extended. */
+static void
+ja_getu(int r, int w)
+{
+  GETR(r);
+  if (w == 4) {
+    C(W_I32_WRAP_I64);
+    C(W_I64_EXTEND_I32_U);
+  }
+}
+
+/* The floating point register r of type ty. */
+static int
+ja_freg(int ty, int r)
+{
+  return ty == JT_FLT ? jw.l_fs + r : jw.l_fd + r;
+}
+
+/* The basic blocks, and the C-stack depth at the start of each.  The C stack
+ * (JI_CPUSH, JI_CPOP) is a local for each depth, so the depth at an
+ * instruction must be the same on every path to it. */
+static bool
+ja_falls_through(const struct jc_insn *i)
+{
+  return !(i->op == JI_B || i->op == JI_BR || i->op == JI_RET || i->op == JI_JMP_ABS);
+}
+
+static bool
+ja_is_frame_pop(const struct jc_insn *i, int d)
+{
+  return i->op == JI_CPOP2 && i->a == JR_BASE && i->b == JR_LR && d == 0;
+}
+
+static void
+ja_blocks(const struct jc_insn *is, int n, int nlabels)
+{
+  jw.bb_of_label = jc_alloc((size_t)(nlabels + 1) * sizeof(int));
+  for (int l = 0; l <= nlabels; l++)
+    jw.bb_of_label[l] = -1;
+  jw.nbb = 1;
+  for (int i = 0; i < n; i++)
+    if (is[i].op == JI_LABEL && i > 0)
+      jw.nbb++;
+  jw.bb_first = jc_alloc((size_t)(jw.nbb + 1) * sizeof(int));
+  jw.bb_depth = jc_alloc((size_t)(jw.nbb + 1) * sizeof(int));
+  int k = 0;
+  jw.bb_first[0] = 0;
+  for (int i = 0; i < n; i++) {
+    if (is[i].op == JI_LABEL) {
+      if (i > 0)
+        jw.bb_first[++k] = i;
+      if (is[i].imm < 0 || is[i].imm > nlabels)
+        ja_decline("bad label");
+      jw.bb_of_label[is[i].imm] = k;
+    }
+  }
+  jw.bb_first[jw.nbb] = n;
+  for (int b = 0; b < jw.nbb; b++)
+    jw.bb_depth[b] = -1;
+  jw.bb_depth[0] = 0;
+  jw.maxdepth = 0;
+  /* A worklist of blocks whose depth is known. */
+  int *work = jc_alloc((size_t)(jw.nbb + 1) * sizeof(int));
+  int nwork = 0;
+  work[nwork++] = 0;
+  while (nwork > 0) {
+    int b = work[--nwork];
+    int d = jw.bb_depth[b];
+    bool falls = true;
+    for (int i = jw.bb_first[b]; i < jw.bb_first[b + 1]; i++) {
+      const struct jc_insn *x = &is[i];
+      int t = -1;
+      switch (x->op) {
+      case JI_CPUSH: d++; break;
+      case JI_CPOP: d--; break;
+      case JI_CPOP2: if (!ja_is_frame_pop(x, d)) d -= 2; break;
+      case JI_B: case JI_BCOND: case JI_TBZW: case JI_TBNZW: case JI_CHECK_RNF:
+        t = x->imm < 0 || x->imm > nlabels ? -1 : jw.bb_of_label[x->imm];
+        if (t < 0)
+          ja_decline("missing label");
+        break;
+      default: break;
+      }
+      if (d < 0)
+        ja_decline("C stack underflow");
+      if (d > jw.maxdepth)
+        jw.maxdepth = d;
+      if (t >= 0) {
+        if (jw.bb_depth[t] < 0) {
+          jw.bb_depth[t] = d;
+          work[nwork++] = t;
+        } else if (jw.bb_depth[t] != d) {
+          ja_decline("the C-stack depth differs between two paths to a label");
+        }
+      }
+      if (!ja_falls_through(x)) {
+        falls = false;
+        break;
+      }
+    }
+    if (falls && b + 1 < jw.nbb) {
+      if (jw.bb_depth[b + 1] < 0) {
+        jw.bb_depth[b + 1] = d;
+        work[nwork++] = b + 1;
+      } else if (jw.bb_depth[b + 1] != d) {
+        ja_decline("the C-stack depth differs between two paths to a label");
+      }
+    }
+  }
+}
+
+/* Translate instruction x, in basic block j, at C-stack depth *dp. */
+static void
+ja_insn(const struct jc_insn *x, int j, int *dp)
+{
+  int a = x->a, b = x->b, c = x->c, w = x->imm2;
+  int d = *dp;
+  switch (x->op) {
+  case JI_LABEL:
+    break;
+  case JI_LI:
+    I64((int64_t)x->imm64);
+    SETR(a);
+    break;
+  case JI_B:
+    ja_jump(j, x->imm, false);
+    break;
+  case JI_BCOND:
+    ja_cond_value(a);
+    ja_jump(j, x->imm, true);
+    break;
+  case JI_TBZW:
+  case JI_TBNZW:
+    GETR(a);
+    C(W_I32_WRAP_I64);
+    I32((uint32_t)1 << w);
+    C(W_I32_AND);
+    if (x->op == JI_TBZW)
+      C(W_I32_EQZ);
+    ja_jump(j, x->imm, true);
+    break;
+  case JI_BR:                   /* the code of a stub: go to the function in R0 */
+  case JI_RET:                  /* the inline return of JH_RET */
+    ja_return();
+    break;
+  case JI_JMP_ABS:
+    switch (x->imm) {
+    case -1:                    /* JB_TAIL_JIT: R0 is the compiled function */
+    case JH_TOP: case JH_EVALA: case JH_RET: case JH_YIELD:
+      ja_return();
+      break;
+    case JH_STACKERR: case JH_DIV0: case JH_OVF:
+      ja_save_state();
+      GET(JL_ENG);
+      I32(x->imm == JH_STACKERR ? 0 : x->imm == JH_DIV0 ? 1 : 2);
+      C(W_CALL);
+      jb_u32(&jw.code, JW_RAISE);
+      C(W_UNREACHABLE);
+      break;
+    default:
+      ja_decline("a jump to an unknown helper");
+    }
+    break;
+  case JI_CALL_ABS:
+    if (x->imm != JH_JIT_EVALA && x->imm != JH_ALLOC1_SLOW)
+      ja_decline("a call of an unknown helper");
+    ja_save_state();
+    GET(JL_ENG);
+    GETR(JR_R0);
+    C(W_I32_WRAP_I64);
+    C(W_CALL);
+    jb_u32(&jw.code, x->imm == JH_JIT_EVALA ? JW_EVAL : JW_ALLOC1);
+    C(W_I64_EXTEND_I32_U);
+    SETR(x->imm == JH_JIT_EVALA ? JR_R0 : JR_R1);
+    ja_load_state();
+    break;
+  case JI_MOV:
+    GETR(b);
+    SETR(a);
+    break;
+  case JI_MOVW:
+    GETR(b);
+    if (w == 4) {
+      C(W_I64_EXTEND32_S);
+    } else {
+      C(W_I32_WRAP_I64);
+      C(W_I64_EXTEND_I32_U);
+    }
+    SETR(a);
+    break;
+  case JI_ADD: case JI_SUB: case JI_MUL: case JI_AND: case JI_OR: case JI_XOR:
+  case JI_SHL: case JI_SAR: case JI_SDIV: case JI_SREM: {
+    static const uint8_t ops[] = {
+      [JI_ADD] = W_I64_ADD, [JI_SUB] = W_I64_SUB, [JI_MUL] = W_I64_MUL, [JI_AND] = W_I64_AND,
+      [JI_OR] = W_I64_OR, [JI_XOR] = W_I64_XOR, [JI_SHL] = W_I64_SHL, [JI_SAR] = W_I64_SHR_S,
+      [JI_SDIV] = W_I64_DIV_S, [JI_SREM] = W_I64_REM_S,
+    };
+    GETR(b);
+    GETR(c);
+    C(ops[x->op]);
+    ja_width(w);
+    SETR(a);
+    break;
+  }
+  case JI_UDIV: case JI_UREM: case JI_SHR:
+    ja_getu(b, w);
+    if (x->op == JI_SHR)
+      GETR(c);
+    else
+      ja_getu(c, w);
+    C(x->op == JI_UDIV ? W_I64_DIV_U : x->op == JI_UREM ? W_I64_REM_U : W_I64_SHR_U);
+    ja_width(w);
+    SETR(a);
+    break;
+  case JI_MSUB:
+    GETR(x->d);
+    GETR(b);
+    GETR(c);
+    C(W_I64_MUL);
+    C(W_I64_SUB);
+    ja_width(w);
+    SETR(a);
+    break;
+  case JI_NEG:
+    I64(0);
+    GETR(b);
+    C(W_I64_SUB);
+    ja_width(w);
+    SETR(a);
+    break;
+  case JI_NOT:
+    GETR(b);
+    I64(-1);
+    C(W_I64_XOR);
+    ja_width(w);
+    SETR(a);
+    break;
+  case JI_CLZ: case JI_CTZ: case JI_POPCNT:
+    GETR(b);
+    if (w == 4) {
+      C(W_I32_WRAP_I64);
+      C(x->op == JI_CLZ ? W_I32_CLZ : x->op == JI_CTZ ? W_I32_CTZ : W_I32_POPCNT);
+      C(W_I64_EXTEND_I32_U);
+    } else {
+      C(x->op == JI_CLZ ? W_I64_CLZ : x->op == JI_CTZ ? W_I64_CTZ : W_I64_POPCNT);
+    }
+    SETR(a);
+    break;
+  case JI_ADDI: case JI_SUBI:
+    GETR(b);
+    I64(x->imm);
+    C(x->op == JI_ADDI ? W_I64_ADD : W_I64_SUB);
+    ja_width(w);
+    SETR(a);
+    break;
+  case JI_SHLI: case JI_SARI:
+    GETR(b);
+    I64(x->imm);
+    C(x->op == JI_SHLI ? W_I64_SHL : W_I64_SHR_S);
+    ja_width(w);
+    SETR(a);
+    break;
+  case JI_SHRI:
+    ja_getu(b, w);
+    I64(x->imm);
+    C(W_I64_SHR_U);
+    ja_width(w);
+    SETR(a);
+    break;
+  case JI_CMP:
+    GETR(a);
+    SET(JL_CA);
+    GETR(b);
+    SET(JL_CB);
+    jw.cmpk = 1;
+    break;
+  case JI_CMPI:
+  case JI_CMNI:
+    GETR(a);
+    SET(JL_CA);
+    I64(x->op == JI_CMPI ? (int64_t)x->imm : -(int64_t)x->imm);
+    SET(JL_CB);
+    jw.cmpk = 1;
+    break;
+  case JI_CMPIW:
+    GETR(a);
+    C(W_I64_EXTEND32_S);
+    SET(JL_CA);
+    I64((int32_t)x->imm);
+    SET(JL_CB);
+    jw.cmpk = 1;
+    break;
+  case JI_SUBSIW:
+    GETR(b);
+    I64(x->imm);
+    C(W_I64_SUB);
+    C(W_I64_EXTEND32_S);
+    TEE(JL_CA);
+    SETR(a);
+    I64(0);
+    SET(JL_CB);
+    jw.cmpk = 1;
+    break;
+  case JI_LOAD:
+  case JI_LOADU:
+    ja_load(a, b, x->imm, w);
+    break;
+  case JI_STORE:
+    ja_store(a, b, x->imm, w);
+    break;
+  case JI_LOADM:
+    ja_load(a, b, 0, x->imm);
+    break;
+  case JI_STOREM:
+    ja_store(a, b, 0, x->imm);
+    break;
+  case JI_PUSH:
+    GETR(JR_STK);
+    I64(sizeof(NODEPTR));
+    C(W_I64_SUB);
+    SETR(JR_STK);
+    ja_store(a, JR_STK, 0, sizeof(NODEPTR));
+    break;
+  case JI_POP:
+    ja_load(a, JR_STK, 0, sizeof(NODEPTR));
+    GETR(JR_STK);
+    I64(sizeof(NODEPTR));
+    C(W_I64_ADD);
+    SETR(JR_STK);
+    break;
+  case JI_POP2:
+    ja_load(a, JR_STK, 0, sizeof(NODEPTR));
+    ja_load(b, JR_STK, sizeof(NODEPTR), sizeof(NODEPTR));
+    GETR(JR_STK);
+    I64(2 * sizeof(NODEPTR));
+    C(W_I64_ADD);
+    SETR(JR_STK);
+    break;
+  case JI_CPUSH:
+    GETR(a);
+    SET(JL_CSTK + d);
+    d++;
+    break;
+  case JI_CPOP:
+    d--;
+    GET(JL_CSTK + d);
+    SETR(a);
+    break;
+  case JI_CPOP2:
+    if (!ja_is_frame_pop(x, d)) {
+      GET(JL_CSTK + d - 1);
+      SETR(a);
+      GET(JL_CSTK + d - 2);
+      SETR(b);
+      d -= 2;
+    }
+    break;
+  case JI_CSUB:                 /* the native frame of a nested evaluation: none here */
+  case JI_UNLINK_JF:
+    break;
+  case JI_UBFXW:
+    GETR(b);
+    C(W_I32_WRAP_I64);
+    I32(x->imm);
+    C(W_I32_SHR_U);
+    I32(x->imm2 >= 32 ? -1 : (int32_t)(((uint32_t)1 << x->imm2) - 1));
+    C(W_I32_AND);
+    C(W_I64_EXTEND_I32_U);
+    SETR(a);
+    break;
+  case JI_ANDIW_BITS:
+    GETR(b);
+    C(W_I32_WRAP_I64);
+    I32((int32_t)(((uint32_t)1 << x->imm) - 1));
+    C(W_I32_AND);
+    C(W_I64_EXTEND_I32_U);
+    SETR(a);
+    break;
+  case JI_SHRIW:
+    GETR(b);
+    C(W_I32_WRAP_I64);
+    I32(x->imm);
+    C(W_I32_SHR_U);
+    C(W_I64_EXTEND_I32_U);
+    SETR(a);
+    break;
+  case JI_ORI1:
+    GETR(b);
+    I64(1);
+    C(W_I64_OR);
+    SETR(a);
+    break;
+  case JI_BIC1:
+    GETR(b);
+    I64(~(int64_t)1);
+    C(W_I64_AND);
+    SETR(a);
+    break;
+  case JI_ADDSTKW:
+    GETR(JR_STK);
+    ja_getu(a, 4);
+    I64(sizeof(NODEPTR));
+    C(W_I64_MUL);
+    C(W_I64_ADD);
+    SETR(JR_STK);
+    break;
+  case JI_FMOVTO:
+    GETR(b);
+    if (x->ty == JT_FLT) {
+      C(W_I32_WRAP_I64);
+      C(W_F32_REINTERPRET_I32);
+    } else {
+      C(W_F64_REINTERPRET_I64);
+    }
+    SET(ja_freg(x->ty, a));
+    break;
+  case JI_FMOVFROM:
+    GET(ja_freg(x->ty, b));
+    if (x->ty == JT_FLT) {
+      C(W_I32_REINTERPRET_F32);
+      C(W_I64_EXTEND_I32_U);
+    } else {
+      C(W_I64_REINTERPRET_F64);
+    }
+    SETR(a);
+    break;
+  case JI_FADD: case JI_FSUB: case JI_FMUL: case JI_FDIV: {
+    bool f32 = x->ty == JT_FLT;
+    int k = x->op - JI_FADD;
+    GET(ja_freg(x->ty, b));
+    GET(ja_freg(x->ty, c));
+    C((f32 ? W_F32_ADD : W_F64_ADD) + k);
+    SET(ja_freg(x->ty, a));
+    break;
+  }
+  case JI_FNEG: case JI_FRINTZ: case JI_FRINTM: case JI_FRINTP: case JI_FRINTN: {
+    bool f32 = x->ty == JT_FLT;
+    GET(ja_freg(x->ty, b));
+    switch (x->op) {
+    case JI_FNEG: C(f32 ? W_F32_NEG : W_F64_NEG); break;
+    case JI_FRINTZ: C(f32 ? W_F32_TRUNC : W_F64_TRUNC); break;
+    case JI_FRINTM: C(f32 ? W_F32_FLOOR : W_F64_FLOOR); break;
+    case JI_FRINTP: C(f32 ? W_F32_CEIL : W_F64_CEIL); break;
+    default: C(f32 ? W_F32_NEAREST : W_F64_NEAREST); break;
+    }
+    SET(ja_freg(x->ty, a));
+    break;
+  }
+  case JI_SCVTF: case JI_UCVTF: {
+    bool f32 = x->ty == JT_FLT, u = x->op == JI_UCVTF;
+    GETR(b);
+    if (w == 4) {
+      C(W_I32_WRAP_I64);
+      C(f32 ? (u ? W_F32_CONVERT_I32_U : W_F32_CONVERT_I32_S) : (u ? W_F64_CONVERT_I32_U : W_F64_CONVERT_I32_S));
+    } else {
+      C(f32 ? (u ? W_F32_CONVERT_I64_U : W_F32_CONVERT_I64_S) : (u ? W_F64_CONVERT_I64_U : W_F64_CONVERT_I64_S));
+    }
+    SET(ja_freg(x->ty, a));
+    break;
+  }
+  case JI_FCVTZS:
+    GET(ja_freg(x->ty, b));
+    C(W_PREFIX_FC);
+    jb_u32(&jw.code, x->ty == JT_FLT ? 4 : 6);   /* i64.trunc_sat_f32_s, i64.trunc_sat_f64_s */
+    ja_width(w);
+    SETR(a);
+    break;
+  case JI_FCVT:
+    if (x->ty == JT_DBL) {
+      GET(ja_freg(JT_FLT, b));
+      C(W_F64_PROMOTE_F32);
+    } else {
+      GET(ja_freg(JT_DBL, b));
+      C(W_F32_DEMOTE_F64);
+    }
+    SET(ja_freg(x->ty, a));
+    break;
+  case JI_FCMP:
+    GET(ja_freg(x->ty, a));
+    if (x->ty == JT_FLT)
+      C(W_F64_PROMOTE_F32);
+    SET(jw.l_fd + 2);
+    GET(ja_freg(x->ty, b));
+    if (x->ty == JT_FLT)
+      C(W_F64_PROMOTE_F32);
+    SET(jw.l_fd + 3);
+    jw.cmpk = 2;
+    break;
+  case JI_BLR:
+    ja_decline("a call through a register");
+  case JI_CHECK_RNF: case JI_EV_SAVE: case JI_EV_LOAD: case JI_CCALL_ARG: case JI_CCALL_CALL: case JI_CCALL_RET:
+    ja_decline("a foreign call");
+  default:
+    ja_decline("an unknown instruction");
+  }
+  *dp = d;
+}
+
 /* Translate the instructions is[0..n-1] of a function, with labels 0..nlabels-1.
  * Returns the number of bytes of the module, and the module in *code, or -1
  * when the backend declines the function (ja_why says why). */
 static int
 ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
 {
-  (void)is;
-  (void)nlabels;
   ja_offs = jc_alloc((size_t)(n + 1) * sizeof(int));
   *code = 0;
-  ja_why = "the WebAssembly back end declines everything";
-  return -1;
+  memset(&jw, 0, sizeof jw);
+  ja_why = NULL;
+  jmp_buf saved;
+  memcpy(&saved, &jc_failed, sizeof(jmp_buf));
+  if (MHS_SETJMP(jc_failed)) {
+    /* The backend declined (or ran out of memory): the caller lists the
+     * function, then fails. */
+    memcpy(&jc_failed, &saved, sizeof(jmp_buf));
+    if (!ja_why)
+      ja_why = jc_why;
+    return -1;
+  }
+
+  ja_blocks(is, n, nlabels);
+  jw.l_pc = JL_CSTK + jw.maxdepth;
+  jw.l_fd = jw.l_pc + 1;
+  jw.l_fs = jw.l_fd + 4;
+
+  /* The body: the locals, the prologue, then the dispatch loop with a block
+   * for each basic block.  The code of basic block j follows the end of
+   * block j, so a br to block k from inside basic block j < k goes to k. */
+  struct ja_buf *f = &jw.code;
+  jb_u32(f, 4);                                   /* groups of locals */
+  jb_u32(f, (uint32_t)(JR_NUM + 2 + jw.maxdepth)); C(WT_I64);
+  jb_u32(f, 1); C(WT_I32);
+  jb_u32(f, 4); C(WT_F64);
+  jb_u32(f, 2); C(WT_F32);
+  GET(JL_NODE);
+  C(W_I64_EXTEND_I32_U);
+  SETR(JR_R0);
+  ja_load(JR_R1, JR_R0, (int)offsetof(struct node, uarg), sizeof(void *));  /* the struct jit_desc */
+  GET(JL_BASE);
+  C(W_I64_EXTEND_I32_U);
+  SETR(JR_BASE);
+  ja_load32(JR_LIMIT, (int)offsetof(struct engine, stack_limit), false);
+  ja_load_state();
+  I64(MK_DATA_TAG(D_INT));
+  SETR(JR_DINT);
+  I64(MK_DATA_TAG(D_IND));
+  SETR(JR_DIND);
+  C(W_LOOP);
+  C(WT_VOID);
+  for (int b = 0; b < jw.nbb; b++) {
+    C(W_BLOCK);
+    C(WT_VOID);
+  }
+  GET(jw.l_pc);
+  C(W_BR_TABLE);
+  jb_u32(f, (uint32_t)jw.nbb);
+  for (int b = 0; b < jw.nbb; b++)
+    jb_u32(f, (uint32_t)b);
+  jb_u32(f, (uint32_t)(jw.nbb - 1));
+  for (int b = 0; b < jw.nbb; b++) {
+    C(W_END);
+    int dep = jw.bb_depth[b];
+    jw.cmpk = 0;
+    for (int i = jw.bb_first[b]; i < jw.bb_first[b + 1]; i++) {
+      ja_offs[i] = f->n;
+      if (dep < 0)
+        continue;               /* it cannot be reached */
+      ja_insn(&is[i], b, &dep);
+    }
+    if (jw.bb_depth[b] < 0)
+      C(W_UNREACHABLE);
+  }
+  ja_offs[n] = f->n;
+  C(W_UNREACHABLE);             /* the end of the last block */
+  C(W_END);                     /* the loop */
+  C(W_UNREACHABLE);
+  C(W_END);                     /* the function */
+  memcpy(&jc_failed, &saved, sizeof(jmp_buf));
+
+  /* The module. */
+  struct ja_buf m = { 0, 0, 0 }, s = { 0, 0, 0 };
+  static const uint8_t header[] = { 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 };
+  jb_bytes(&m, header, sizeof header);
+  /* Types: 0 the function, (eng, node, base) -> node; 1 eval and alloc1, (eng, node) -> node; 2 raise, (eng, k). */
+  jb_u32(&s, 3);
+  jb_byte(&s, 0x60); jb_u32(&s, 3); jb_byte(&s, WT_I32); jb_byte(&s, WT_I32); jb_byte(&s, WT_I32);
+  jb_u32(&s, 1); jb_byte(&s, WT_I32);
+  jb_byte(&s, 0x60); jb_u32(&s, 2); jb_byte(&s, WT_I32); jb_byte(&s, WT_I32); jb_u32(&s, 1); jb_byte(&s, WT_I32);
+  jb_byte(&s, 0x60); jb_u32(&s, 2); jb_byte(&s, WT_I32); jb_byte(&s, WT_I32); jb_u32(&s, 0);
+  jb_section(&m, 1, &s);
+  /* Imports: the memory, and the helpers h0.. (eval.c gives them in this order). */
+  s.n = 0;
+  jb_u32(&s, 1 + JW_NHELPERS);
+  jb_name(&s, "env"); jb_name(&s, "memory"); jb_byte(&s, 0x02); jb_byte(&s, 0x00); jb_u32(&s, 0);
+  jb_name(&s, "env"); jb_name(&s, "h0"); jb_byte(&s, 0x00); jb_u32(&s, 1);
+  jb_name(&s, "env"); jb_name(&s, "h1"); jb_byte(&s, 0x00); jb_u32(&s, 1);
+  jb_name(&s, "env"); jb_name(&s, "h2"); jb_byte(&s, 0x00); jb_u32(&s, 2);
+  jb_section(&m, 2, &s);
+  /* The function, of type 0, after the imported helpers. */
+  s.n = 0;
+  jb_u32(&s, 1); jb_u32(&s, 0);
+  jb_section(&m, 3, &s);
+  s.n = 0;
+  jb_u32(&s, 1); jb_name(&s, "f"); jb_byte(&s, 0x00); jb_u32(&s, JW_NHELPERS);
+  jb_section(&m, 7, &s);
+  s.n = 0;
+  jb_u32(&s, 1); jb_u32(&s, (uint32_t)f->n); jb_bytes(&s, f->p, f->n);
+  jb_section(&m, 10, &s);
+  *code = m.p;
+  return m.n;
 }
+
+#undef C
+#undef GET
+#undef SET
+#undef TEE
+#undef GETR
+#undef SETR
+#undef I32
+#undef I64
+#undef MEMARG
 
 /* List instruction i, after ja_assemble. */
 static void
