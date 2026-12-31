@@ -27,8 +27,9 @@
  *       R0, which the native helper keeps; the module keeps it in a local.
  *   import env.h2       void jit_wasm_raise(struct engine *eng, int k)
  *       JH_STACKERR (k = 0), JH_DIV0 (1), JH_OVF (2).  It does not return.
- *   import env.table    the table of the C functions of the runtime, only
- *       in a module that calls one (JI_CCALL_CALL, call_indirect).
+ *   import env.t<i>     the C function at index i of the table of the
+ *       runtime, which the module calls (JI_CCALL_CALL); its type is that of
+ *       ffi_sig.  sqrt is f64.sqrt.
  * Before each call of a helper and before each return, f writes stack_ptr,
  * bump_ptr, bump_end, and glob_slice to eng; after a call it reads them
  * again.  No other register is read again: at a call that can collect
@@ -320,11 +321,10 @@ static struct {
   int maxdepth;                 /* the most entries on the C stack */
   int l_pc, l_fd, l_fs;         /* the locals after the C stack: the block to go to, F (f64 x 4), F (f32 x 2) */
   int cmpk;                     /* what the last compare compared: 0 nothing, 1 integers, 2 floating point */
-  int nargs;                    /* the arguments of a C call so far, see JI_CCALL_ARG */
-  char argty[JW_MAX_ARGS];
-  int argloc[JW_MAX_ARGS];
-  int ncfun;                    /* the imported C functions */
-  const struct ffi_entry *cfun[64];
+  int ncarg;                    /* the most arguments of a C call: locals after the C stack */
+  char argty[JW_MAX_ARGS];      /* the C types of the arguments of the next C call (ffi_sig) */
+  int ncfun;                    /* the imported C functions: their index in the table, their ffi_sig */
+  struct { uint32_t index; char sig[JW_MAX_ARGS + 2]; } cfun[64];
 } jw;
 
 static NORETURN void
@@ -583,6 +583,12 @@ ja_blocks(const struct jc_insn *is, int n, int nlabels)
       case JI_CPUSH: d++; break;
       case JI_CPOP: d--; break;
       case JI_CCALL_ARG: if (x->b == 1) d--; break;   /* an argument from the C stack */
+      case JI_CCALL_CALL:
+        if (x->imm2 > JW_MAX_ARGS)
+          ja_decline("too many arguments");
+        if (x->imm2 > jw.ncarg)
+          jw.ncarg = x->imm2;
+        break;
       case JI_B: case JI_BCOND: case JI_TBZW: case JI_TBNZW: case JI_CHECK_RNF:
         t = x->imm < 0 || x->imm > nlabels ? -1 : jw.bb_of_label[x->imm];
         if (t < 0)
@@ -999,22 +1005,19 @@ ja_insn(const struct jc_insn *x, int j, int *dp)
     MEMARG(offsetof(struct engine, doing_rnf));
     ja_jump(j, x->imm, true);
     break;
-  case JI_CCALL_ARG: {
+  case JI_CCALL_ARG:            /* argument imm2 of the next C call, of the C type imm */
     /* The arguments come last first: the last from R0, the others off the C stack. */
-    int k = JW_MAX_ARGS - 1 - jw.nargs;
-    if (jw.nargs >= JW_MAX_ARGS)
-      ja_decline("too many arguments");
+    if (x->imm2 < 0 || x->imm2 >= jw.ncarg)
+      ja_decline("a C argument");
     if (b == 0) {
       GETR(JR_R0);
     } else {
       d--;
       GET(JL_CSTK + d);
     }
-    SET(JL_CSTK + jw.maxdepth + k);
-    jw.argloc[k] = JL_CSTK + jw.maxdepth + k;
-    jw.nargs++;
+    SET(JL_CSTK + jw.maxdepth + x->imm2);
+    jw.argty[x->imm2] = (char)x->imm;
     break;
-  }
   case JI_EV_SAVE:
     ja_save_state();
     break;
@@ -1022,15 +1025,16 @@ ja_insn(const struct jc_insn *x, int j, int *dp)
     ja_load_state();
     break;
   case JI_CCALL_CALL: {
-    const struct ffi_entry *fe = (const struct ffi_entry *)(intptr_t)x->imm;
-    const char *sig = fe->ffi_sig;
-    int n = fe->ffi_arity;
-    if (n != jw.nargs)
-      ja_decline("C call arity");
+    /* imm is the C type of the result, imm2 the number of arguments, and
+     * imm64 the function, an index in the table of the runtime. */
+    char sig[JW_MAX_ARGS + 2];
+    int n = x->imm2;
+    sig[0] = (char)x->imm;
     /* The arguments, in order, as their WebAssembly types (wasm32: an int, an
      * intptr_t and a pointer are i32, an int64_t i64). */
     for (int i = 0; i < n; i++) {
-      GET(jw.argloc[JW_MAX_ARGS - n + i]);
+      sig[1 + i] = jw.argty[i];
+      GET(JL_CSTK + jw.maxdepth + i);
       switch (sig[1 + i]) {
       case 'd': C(W_F64_REINTERPRET_I64); break;
       case 'f': C(W_I32_WRAP_I64); C(W_F32_REINTERPRET_I32); break;
@@ -1038,16 +1042,19 @@ ja_insn(const struct jc_insn *x, int j, int *dp)
       default: C(W_I32_WRAP_I64); break;
       }
     }
-    if (strcmp(fe->ffi_name, "sqrt") == 0 && strcmp(sig, "dd") == 0) {
+    sig[1 + n] = 0;
+    if (strcmp(x->cmt, "sqrt") == 0 && strcmp(sig, "dd") == 0) {
       C(0x9f);                  /* f64.sqrt, as C's sqrt: correctly rounded */
     } else {
       int k;
-      for (k = 0; k < jw.ncfun && jw.cfun[k] != fe; k++)
+      for (k = 0; k < jw.ncfun && jw.cfun[k].index != (uint32_t)x->imm64; k++)
         ;
       if (k == jw.ncfun) {
         if (k >= (int)(sizeof jw.cfun / sizeof jw.cfun[0]))
           ja_decline("too many C functions");
-        jw.cfun[jw.ncfun++] = fe;
+        jw.cfun[k].index = (uint32_t)x->imm64;
+        strcpy(jw.cfun[k].sig, sig);
+        jw.ncfun++;
       }
       C(W_CALL);
       jb_u32(&jw.code, (uint32_t)(JW_NHELPERS + k));
@@ -1057,10 +1064,10 @@ ja_insn(const struct jc_insn *x, int j, int *dp)
     case 'f': C(W_I32_REINTERPRET_F32); C(W_I64_EXTEND_I32_U); SETR(JR_R0); break;
     case 'L': SETR(JR_R0); break;
     case 'v': break;
-    case 'u': case 'p': C(W_I64_EXTEND_I32_U); SETR(JR_R0); break;
-    default: C(W_I64_EXTEND_I32_S); SETR(JR_R0); break;
+    case 'p': C(W_I64_EXTEND_I32_U); SETR(JR_R0); break;
+    default: C(W_I64_EXTEND_I32_S); SETR(JR_R0); break;   /* an Int or a Word stays sign extended */
     }
-    jw.nargs = 0;
+    jw.cmpk = 0;                /* the native call changes the flags */
     break;
   }
   case JI_CCALL_RET:            /* JI_CCALL_CALL has put the value in R0 */
@@ -1093,7 +1100,7 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
   }
 
   ja_blocks(is, n, nlabels);
-  jw.l_pc = JL_CSTK + jw.maxdepth + JW_MAX_ARGS;   /* the C stack, then the arguments of a C call */
+  jw.l_pc = JL_CSTK + jw.maxdepth + jw.ncarg;   /* the C stack, then the arguments of a C call */
   jw.l_fd = jw.l_pc + 1;
   jw.l_fs = jw.l_fd + 4;
 
@@ -1102,7 +1109,7 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
    * block j, so a br to block k from inside basic block j < k goes to k. */
   struct ja_buf *f = &jw.code;
   jb_u32(f, 4);                                   /* groups of locals */
-  jb_u32(f, (uint32_t)(JR_NUM + 2 + jw.maxdepth + JW_MAX_ARGS)); C(WT_I64);
+  jb_u32(f, (uint32_t)(JR_NUM + 2 + jw.maxdepth + jw.ncarg)); C(WT_I64);
   jb_u32(f, 1); C(WT_I32);
   jb_u32(f, 4); C(WT_F64);
   jb_u32(f, 2); C(WT_F32);
@@ -1163,8 +1170,8 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
   jb_byte(&s, 0x60); jb_u32(&s, 2); jb_byte(&s, WT_I32); jb_byte(&s, WT_I32); jb_u32(&s, 1); jb_byte(&s, WT_I32);
   jb_byte(&s, 0x60); jb_u32(&s, 2); jb_byte(&s, WT_I32); jb_byte(&s, WT_I32); jb_u32(&s, 0);
   for (int k = 0; k < jw.ncfun; k++) {
-    const char *sig = jw.cfun[k]->ffi_sig;
-    int n = jw.cfun[k]->ffi_arity;
+    const char *sig = jw.cfun[k].sig;
+    int n = (int)strlen(sig) - 1;
     jb_byte(&s, 0x60);
     jb_u32(&s, (uint32_t)n);
     for (int i = 0; i < n; i++)
@@ -1187,7 +1194,7 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
   jb_name(&s, "env"); jb_name(&s, "h2"); jb_byte(&s, 0x00); jb_u32(&s, 2);
   for (int k = 0; k < jw.ncfun; k++) {
     char name[24];
-    snprintf(name, sizeof name, "t%d", (int)(intptr_t)jw.cfun[k]->ffi_cfunc);
+    snprintf(name, sizeof name, "t%u", jw.cfun[k].index);
     jb_name(&s, "env"); jb_name(&s, name); jb_byte(&s, 0x00); jb_u32(&s, (uint32_t)(3 + k));
   }
   jb_section(&m, 2, &s);

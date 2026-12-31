@@ -263,6 +263,8 @@ static bool jc_wasm;            /* the expansion for jit_wasm.c is in progress *
 #else
 #define jc_wasm 0
 #endif
+/* The blocks are also for the WebAssembly target. */
+#define JC_WASM_BLOCKS (WANT_JIT_WASM || JIT_WASM_DUMP)
 #if JIT_WASM_DUMP
 #define JC_PTR_SIZE 4
 #define JC_INT_SIZE 4
@@ -1839,6 +1841,9 @@ jc_direct_ffi(struct jc_env *env, struct jc_exp *e, const struct ffi_entry **out
       ngpr++;
   }
   if (sig[1 + n] != '\0')
+    return false;
+  /* Version 1 of the WebAssembly JIT calls C directly only with numbers. */
+  if (JC_WASM_BLOCKS && strchr(sig, 'p'))
     return false;
 #if defined(__aarch64__)
   if (ngpr > 8 || nfp > 8)
@@ -4841,20 +4846,24 @@ jc_expand(struct jc_block *b)
     /* Abort via T_IO_PERFORMIO if rnfNoErr is active (never call C under doing_rnf). */
     jc_i(JI_CHECK_RNF, 0, 0, 0, b->l1);
     /* Move last arg from JR_R0 first, then pop args n-2..0 from C stack. */
+    /* For the WebAssembly target, imm of an argument and of the call is the
+     * C type (ffi_sig), imm2 the position of the argument and the number of
+     * arguments. */
     for (int i = n - 1; i >= 0; i--) {
       struct jc_insn *ai = jc_insn(JI_CCALL_ARG);
       ai->ty = kind[i];
       ai->a = idx[i];
       ai->b = (i == n - 1) ? 0 : 1;
+      ai->imm = sig[1 + i];
+      ai->imm2 = i;
     }
     jc_i(JI_EV_SAVE, 0, 0, 0, 0);
     {
       struct jc_insn *ci = jc_insn(JI_CCALL_CALL);
       ci->imm64 = (uint64_t)(uintptr_t)fe->ffi_cfunc;
       ci->cmt = fe->ffi_name;
-#if WANT_JIT_WASM
-      ci->imm = (int)(intptr_t)fe;   /* the WebAssembly back end needs the C types (ffi_sig) */
-#endif
+      ci->imm = sig[0];
+      ci->imm2 = n;
     }
     jc_i(JI_EV_LOAD, 0, 0, 0, 0);
     if (sig[0] == 'd' || sig[0] == 'f' || sig[0] == 'i' || sig[0] == 'u') {
@@ -4867,11 +4876,10 @@ jc_expand(struct jc_block *b)
     jc_li(JR_R0, combPERFORMIO.node_bits, "IO.performIO");
     int r_insn = jc_ninsns;
     jc_x_jit_evala(r_insn, b->a, b->b, 0);
-#if WANT_JIT_WASM
     /* The evaluation does not come back (rnf_abort), but the code after it is
      * the next stub, at another depth of the C stack: end the stub here. */
-    jc_x_jump(JH_TOP);
-#endif
+    if (jc_wasm)
+      jc_x_jump(JH_TOP);
     break;
   }
   case JB_ARR_READ: {
@@ -5289,6 +5297,10 @@ jwd_usedef(const struct jc_insn *i, uint32_t *use, uint32_t *def)
     d = R(i->a); u = R(i->b) | R(i->c) | R(i->d); break;
   case JI_FMOVTO: case JI_SCVTF: case JI_UCVTF:
     u = R(i->b); break;
+  case JI_CCALL_ARG:
+    u = i->b ? 0 : R(JR_R0); break;
+  case JI_CCALL_CALL:
+    d = R(JR_R0); break;
   default:
     break;
   }
@@ -5312,7 +5324,14 @@ jwd_kinds(const struct jc_insn *i, int dep, const uint8_t *in, uint8_t *out, int
   case JI_LI: out[i->a] = JWK_CONST; break;
   case JI_MOV: case JI_ORI1: case JI_BIC1: if (i->a < JR_BASE) out[i->a] = (uint8_t)KIND(i->b); break;
   case JI_LOAD: case JI_LOADU: if (i->a < JR_BASE && i->imm2 == JC_PTR_SIZE) out[i->a] = JWK_PTR; break;
-  case JI_ADDI: if (i->a < JR_BASE && i->b == JR_BUMP) out[i->a] = JWK_FRESH; break;
+  case JI_ADDI: case JI_SUBI: case JI_MOVW:     /* a pointer stays one after an offset */
+    if (i->a < JR_BASE)
+      out[i->a] = i->b == JR_BUMP ? JWK_FRESH : (uint8_t)(JWK_VAL | (KIND(i->b) & (JWK_PTR | JWK_FRESH)));
+    break;
+  case JI_ADD: case JI_SUB:
+    if (i->a < JR_BASE)
+      out[i->a] = (uint8_t)(JWK_VAL | ((KIND(i->b) | KIND(i->c)) & (JWK_PTR | JWK_FRESH)));
+    break;
   case JI_POP: out[i->a] = JWK_PTR; break;
   case JI_POP2: out[i->a] = out[i->b] = JWK_PTR; break;
   case JI_CPUSH: out[JR_BASE + dep] = (uint8_t)KIND(i->a); break;
@@ -5356,7 +5375,7 @@ jwd_gc_live(const struct jc_insn *is, int n, int nlabels)
     for (int k = 0; k < n; k++) {
       if (dep[k] < 0)
         continue;
-      int d = dep[k] + (is[k].op == JI_CPUSH) - (is[k].op == JI_CPOP);
+      int d = dep[k] + (is[k].op == JI_CPUSH) - (is[k].op == JI_CPOP) - (is[k].op == JI_CCALL_ARG && is[k].b);
       if (d > ncs)
         ncs = d;
       int succ[2] = { !jwd_ends(is[k].op) && k + 1 < n ? k + 1 : -1, jwd_target(&is[k], lbl) };
@@ -5385,7 +5404,7 @@ jwd_gc_live(const struct jc_insn *is, int n, int nlabels)
       jwd_usedef(&is[k], &use, &def);
       if (is[k].op == JI_CPUSH && dep[k] >= 0)
         cdef = 1ull << dep[k];
-      if (is[k].op == JI_CPOP && dep[k] > 0)
+      if ((is[k].op == JI_CPOP || (is[k].op == JI_CCALL_ARG && is[k].b)) && dep[k] > 0)
         cuse = 1ull << (dep[k] - 1);
       uint32_t inr = (outr & ~def) | use;
       uint64_t inc = (outc & ~cdef) | cuse;
@@ -5785,7 +5804,7 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
   int arity = jc_peel_lams(expr, &body);
   /* There is no self loop on WebAssembly: it needs a frame chain to repair an
    * unwind (jit_restore_self_loops), see the protocol of jit_wasm.c. */
-  bool self_loop = !WANT_JIT_WASM && !JIT_WASM_DUMP && self != JC_NOVAR && arity > 0 && jc_has_tail_self_call(self, arity, body);
+  bool self_loop = !JC_WASM_BLOCKS && self != JC_NOVAR && arity > 0 && jc_has_tail_self_call(self, arity, body);
   struct jc_env *env = base_env;
 
   memset(&jc_cg, 0, sizeof jc_cg);
