@@ -1973,6 +1973,8 @@ struct engine {
   counter_t       num_jit_orig;     /* the D_JIT nodes that ran their original graph */
   counter_t       num_jit_evals;    /* nested evaluations from compiled code (jit_wasm_eval) */
   counter_t       num_jit_allocs;   /* allocation slow paths of compiled code (jit_wasm_alloc1) */
+  counter_t       num_jit_compiles; /* compilations that compile asked for (T_COMPILE) */
+  counter_t       num_jit_declined; /* those that returned the original node: nothing compiled */
 #endif
   int             js_in_event_loop; /* set while mhs_js_run_threads() runs the threads */
 #endif
@@ -2590,8 +2592,9 @@ jit_code_finish_write(struct engine *eng)
 /* The counters of the JIT, for a page that measures it (Module._mhs_jit_counter):
  * 0 calls of compiled code, 1 D_JIT nodes that ran their original graph,
  * 2 modules loaded, 3 nested evaluations, 4 allocation slow paths of compiled
- * code, 5 milliseconds to load the modules.  A double, so that a count is exact
- * beyond 2^31. */
+ * code, 5 milliseconds to load the modules, 6 compilations that compile asked
+ * for, 7 those declined (compile returned the original node).
+ * A double, so that a count is exact beyond 2^31. */
 EMSCRIPTEN_KEEPALIVE double
 mhs_jit_counter(int k)
 {
@@ -2605,6 +2608,8 @@ mhs_jit_counter(int k)
   case 3: return (double)eng->num_jit_evals;
   case 4: return (double)eng->num_jit_allocs;
   case 5: return jit_wasm_load_ms;
+  case 6: return (double)eng->num_jit_compiles;
+  case 7: return (double)eng->num_jit_declined;
   default: return -1;
   }
 }
@@ -13503,6 +13508,14 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       x = STKARG(1);
       if (JC_MAX_NODES < eng->num_free)
         x = jit_compile(eng, x, dbg);
+#if WANT_JIT_WASM
+      /* A compilation that returns the original node compiled nothing (the
+       * back end declined, or the loader rejected the module), and the
+       * function runs interpreted.  Count it, so that a test sees it. */
+      eng->num_jit_compiles++;
+      if (eq_NODEPTR(x, STKARG(1)))
+        eng->num_jit_declined++;
+#endif
       POPN(2);
       GOIND(x);
     }
@@ -16347,6 +16360,8 @@ print_stats(struct engine *eng, size_t file_size, heapoffs_t start_size, counter
         eng->num_jit_calls, eng->num_jit_orig, jit_wasm_modules, jit_wasm_load_ms);
   PRINT("%"PCOMMA"15"PRIcounter" nested evaluations of compiled code (%"PCOMMA""PRIcounter" allocation slow paths%s)\n",
         eng->num_jit_evals, eng->num_jit_allocs, jit_gc_stress ? ", each with a collection" : "");
+  PRINT("%"PCOMMA"15"PRIcounter" compilations declined (of %"PCOMMA""PRIcounter" that compile asked for)\n",
+        eng->num_jit_declined, eng->num_jit_compiles);
 #endif
   PRINT("%15.2fs jit compiler expired time = %3.1f%%\n",
         (double)eng->jit_micros / 1e6,
