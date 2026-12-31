@@ -248,6 +248,7 @@ enum {
   W_I32_STORE = 0x36, W_I64_STORE = 0x37, W_I64_STORE8 = 0x3c, W_I64_STORE16 = 0x3d, W_I64_STORE32 = 0x3e,
   W_I32_CONST = 0x41, W_I64_CONST = 0x42,
   W_I32_EQZ = 0x45, W_I32_AND = 0x71, W_I32_SHR_U = 0x76, W_I32_CLZ = 0x67, W_I32_CTZ = 0x68, W_I32_POPCNT = 0x69,
+  W_I32_SHL = 0x74,
   W_I64_EQ = 0x51, W_I64_NE = 0x52, W_I64_LT_S = 0x53, W_I64_LT_U = 0x54, W_I64_GT_S = 0x55,
   W_I64_GT_U = 0x56, W_I64_LE_S = 0x57, W_I64_LE_U = 0x58, W_I64_GE_S = 0x59, W_I64_GE_U = 0x5a,
   W_F64_EQ = 0x61, W_F64_NE = 0x62, W_F64_LT = 0x63, W_F64_GT = 0x64, W_F64_LE = 0x65, W_F64_GE = 0x66,
@@ -671,12 +672,37 @@ ja_insn(const struct jc_insn *x, int j, int *dp)
     }
     SETR(a);
     break;
+  case JI_SHL: case JI_SAR: case JI_SHR:
+  case JI_SHLI: case JI_SARI: case JI_SHRI: {
+    /* A shift of a 32-bit Int is an i32 shift, which takes the count modulo
+     * 32, as the C evaluator does on wasm32.  The opcodes are in the order
+     * shl, shr_s, shr_u. */
+    bool w32 = w == 4;
+    bool imm = x->op == JI_SHLI || x->op == JI_SARI || x->op == JI_SHRI;
+    int k = x->op == JI_SHL || x->op == JI_SHLI ? 0 : x->op == JI_SAR || x->op == JI_SARI ? 1 : 2;
+    GETR(b);
+    if (w32)
+      C(W_I32_WRAP_I64);
+    if (imm && w32) {
+      I32(x->imm);
+    } else if (imm) {
+      I64(x->imm);
+    } else {
+      GETR(c);
+      if (w32)
+        C(W_I32_WRAP_I64);
+    }
+    C((w32 ? W_I32_SHL : W_I64_SHL) + k);
+    if (w32)
+      C(W_I64_EXTEND_I32_S);
+    SETR(a);
+    break;
+  }
   case JI_ADD: case JI_SUB: case JI_MUL: case JI_AND: case JI_OR: case JI_XOR:
-  case JI_SHL: case JI_SAR: case JI_SDIV: case JI_SREM: {
+  case JI_SDIV: case JI_SREM: {
     static const uint8_t ops[] = {
       [JI_ADD] = W_I64_ADD, [JI_SUB] = W_I64_SUB, [JI_MUL] = W_I64_MUL, [JI_AND] = W_I64_AND,
-      [JI_OR] = W_I64_OR, [JI_XOR] = W_I64_XOR, [JI_SHL] = W_I64_SHL, [JI_SAR] = W_I64_SHR_S,
-      [JI_SDIV] = W_I64_DIV_S, [JI_SREM] = W_I64_REM_S,
+      [JI_OR] = W_I64_OR, [JI_XOR] = W_I64_XOR, [JI_SDIV] = W_I64_DIV_S, [JI_SREM] = W_I64_REM_S,
     };
     GETR(b);
     GETR(c);
@@ -685,13 +711,10 @@ ja_insn(const struct jc_insn *x, int j, int *dp)
     SETR(a);
     break;
   }
-  case JI_UDIV: case JI_UREM: case JI_SHR:
+  case JI_UDIV: case JI_UREM:
     ja_getu(b, w);
-    if (x->op == JI_SHR)
-      GETR(c);
-    else
-      ja_getu(c, w);
-    C(x->op == JI_UDIV ? W_I64_DIV_U : x->op == JI_UREM ? W_I64_REM_U : W_I64_SHR_U);
+    ja_getu(c, w);
+    C(x->op == JI_UDIV ? W_I64_DIV_U : W_I64_REM_U);
     ja_width(w);
     SETR(a);
     break;
@@ -733,20 +756,6 @@ ja_insn(const struct jc_insn *x, int j, int *dp)
     GETR(b);
     I64(x->imm);
     C(x->op == JI_ADDI ? W_I64_ADD : W_I64_SUB);
-    ja_width(w);
-    SETR(a);
-    break;
-  case JI_SHLI: case JI_SARI:
-    GETR(b);
-    I64(x->imm);
-    C(x->op == JI_SHLI ? W_I64_SHL : W_I64_SHR_S);
-    ja_width(w);
-    SETR(a);
-    break;
-  case JI_SHRI:
-    ja_getu(b, w);
-    I64(x->imm);
-    C(W_I64_SHR_U);
     ja_width(w);
     SETR(a);
     break;
