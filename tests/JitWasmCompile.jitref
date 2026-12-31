@@ -1,0 +1,7 @@
+# 8 declined: 3 array writes, which are not in version 1 of the WebAssembly
+# JIT; 4 values that are not a new function (42, "abc", Just 3, and nfib',
+# which is compiled already); and 1 partial application of a compiled
+# function (add3p).
+compiled 462
+declined 8
+rejected 0

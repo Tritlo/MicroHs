@@ -132,7 +132,8 @@ testwasmjitsem:
 
 # The Jit tests for the JIT for WebAssembly, each inside a callback, against the
 # interpreter (see jitwasm.sh).  Version 1 compiles only at an explicit compile,
-# so they run without +RTS -j.  JITGC=1 adds the collection stress, +RTS -jgc.
+# so they run without +RTS -j.  TEST.jitref has the functions that each test
+# compiles and declines.  JITGC=1 adds the collection stress, +RTS -jgc.
 testjitwasmall:
 	MHSDIR=.. sh jitwasm.sh "$(CRMHS)" JitWasm JitWasmCompile JitWasmAuto JitWasmSelfLoop \
 	  JitWasmCCall JitWasmSeqDiv JitWasmResched

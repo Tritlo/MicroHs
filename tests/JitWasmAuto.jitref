@@ -1,0 +1,4 @@
+# 2 declined: array writes, which are not in version 1 of the WebAssembly JIT.
+compiled 7
+declined 2
+rejected 0
