@@ -5082,7 +5082,10 @@ sample_hot(struct engine *eng, struct sample_entry *e)
 {
   eng->num_samples_hot++;
 #if WANT_JIT
-  if (jit_auto)
+  /* Version 1 of the WebAssembly JIT compiles only at an explicit compile:
+   * outside a callback compiled code does not run, so its original graph
+   * stays hot, and +RTS -j would compile it again and again. */
+  if (jit_auto && !WANT_JIT_WASM)
     jit_hot(eng, e);
 #else
   (void)e;
