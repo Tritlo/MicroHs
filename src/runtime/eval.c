@@ -72,11 +72,28 @@ extern char L_jit_resume[];
 #define ASM_EXTERN static
 #endif
 
+/* The JIT for WebAssembly (jit_wasm.c): the JIT front end with a back end that
+ * makes a WebAssembly module, which the C evaluator calls.  Off by default. */
+#if !defined(WANT_JIT_WASM)
+#define WANT_JIT_WASM 0
+#endif
+#if WANT_JIT_WASM && (HAS_ASM || !defined(__EMSCRIPTEN__))
+#error "WANT_JIT_WASM is for the emscripten targets"
+#endif
+#if WANT_JIT_WASM
+/* The most nested calls of compiled code; a deeper D_JIT runs its original graph. */
+#define JIT_WASM_MAX_DEPTH 1000
+/* There are no assembly helpers: the back end names a helper by its number. */
+static void * const evala_jit_helpers[13];
+static char L_jit_resume[1];
+#endif
+
 /* Extracting the code of a function from the graph (extract.c), for the JIT,
  * which needs the assembly evaluator, and for the sampler. */
-#define WANT_EXTRACT (HAS_ASM || WANT_SAMPLE)
-/* The JIT compiler (jit.c), behind the compile primitive.  Its code runs in the assembly evaluator. */
-#define WANT_JIT HAS_ASM
+#define WANT_EXTRACT (HAS_ASM || WANT_SAMPLE || WANT_JIT_WASM)
+/* The JIT compiler (jit.c), behind the compile primitive.  Its code runs in the assembly evaluator,
+ * or with WANT_JIT_WASM in the C evaluator. */
+#define WANT_JIT (HAS_ASM || WANT_JIT_WASM)
 
 #if !defined(WANT_ENGINES)
 #define WANT_ENGINES WANT_THREADS
@@ -1946,6 +1963,11 @@ struct engine {
   int             main_started;     /* set when main has started (mhs_main_body) */
   int             main_finished;    /* set when the main thread has finished */
   int             in_js_callback;   /* non-zero while a JavaScript callback runs Haskell */
+#if WANT_JIT_WASM
+  int             jit_depth;        /* the nesting of calls of compiled code, see Note [The WebAssembly JIT] */
+  counter_t       num_jit_calls;    /* the calls of compiled code */
+  counter_t       num_jit_orig;     /* the D_JIT nodes that ran their original graph */
+#endif
   int             js_in_event_loop; /* set while mhs_js_run_threads() runs the threads */
 #endif
 
@@ -2517,6 +2539,102 @@ new_jit(struct engine *eng, const void *code, size_t bytes, uint32_t arity,
 {
   return new_jit_raw(eng, code, bytes, arity, refs ? refs->size : 0, refs ? refs->array : NULL, orig);
 }
+#elif WANT_JIT_WASM
+/*
+ * The code of a compiled function is a WebAssembly module with one function,
+ * made by jit_wasm.c.  The loader compiles and instantiates it synchronously,
+ * and puts the function into the function table of the runtime.  jd_code is
+ * its index in the table, which is a C function pointer.  The module imports
+ * the memory of the runtime and the helpers, which are C functions.
+ */
+static tag_t jit_wasm_eval(struct engine *eng, tag_t n);
+static tag_t jit_wasm_alloc1(struct engine *eng, tag_t r0);
+static void jit_wasm_raise(struct engine *eng, int exn);
+static counter_t jit_wasm_modules;      /* the modules loaded */
+static double jit_wasm_load_ms;         /* the time to compile and instantiate them */
+
+EM_JS(int, jit_wasm_load, (const uint8_t *bytes, int len, const int *helpers, int nhelpers, double *ms), {
+  var t0 = performance.now();
+  var r = -1;
+  try {
+    var env = { memory: Module.wasmMemory };
+    for (var i = 0; i < nhelpers; i++)
+      env["h" + i] = Module.wasmTable.get(HEAP32[(helpers >> 2) + i]);
+    var mod = new WebAssembly.Module(HEAPU8.subarray(bytes, bytes + len));
+    var inst = new WebAssembly.Instance(mod, { env: env });
+    r = Module.addFunction(inst.exports.f);
+  } catch (e) {
+    console.error("mhs: JIT module rejected: " + e);
+  }
+  HEAPF64[ms >> 3] = performance.now() - t0;
+  return r;
+});
+EM_JS(void, jit_wasm_unload, (int idx), { Module.removeFunction(idx); });
+
+static void
+jit_code_finish_write(struct engine *eng)
+{
+  (void)eng;
+}
+
+static void
+jit_code_free(struct engine *eng, void *code)
+{
+  (void)eng;
+  jit_wasm_unload((int)(intptr_t)code);
+}
+
+static struct jit_desc *
+new_jit_raw_try(struct engine *eng, const void *code, size_t bytes, uint32_t arity,
+                size_t nrefs, const NODEPTR *refs, NODEPTR orig, bool batch_write, const char **errp)
+{
+  (void)batch_write;
+  static const int helpers[] = {
+    (int)(intptr_t)jit_wasm_eval, (int)(intptr_t)jit_wasm_alloc1, (int)(intptr_t)jit_wasm_raise,
+  };
+  struct jit_desc *jd = MALLOC(sizeof(struct jit_desc) + nrefs * sizeof(NODEPTR));
+  if (!jd) {
+    if (errp) *errp = "Out of memory";
+    return NULL;
+  }
+  double ms = 0;
+  int idx = jit_wasm_load(code, (int)bytes, helpers, (int)(sizeof helpers / sizeof helpers[0]), &ms);
+  jit_wasm_load_ms += ms;
+  if (idx <= 0) {
+    FREE(jd);
+    if (errp) *errp = "WebAssembly module rejected";
+    return NULL;
+  }
+  jit_wasm_modules++;
+  jd->jd_code = (void *)(intptr_t)idx;
+  jd->jd_size = bytes;
+  jd->jd_marked = 0;
+  jd->jd_arity = arity;
+  jd->jd_nrefs = (uint32_t)nrefs;
+  jd->jd_orig = orig;
+  jd->jd_aux = NULL;
+  jd->jd_aux1 = 0;
+  jd->jd_aux2 = 0;
+  jd->jd_aux3 = 0;
+  for (size_t i = 0; i < nrefs; i++)
+    jd->jd_refs[i] = refs[i];
+  jd->jd_next = eng->all_jits;
+  eng->all_jits = jd;
+  eng->num_jit_funs++;
+  eng->jit_code_bytes += bytes;
+  return jd;
+}
+
+static struct jit_desc *
+new_jit_raw(struct engine *eng, const void *code, size_t bytes, uint32_t arity,
+            size_t nrefs, const NODEPTR *refs, NODEPTR orig)
+{
+  const char *err = "Out of memory";
+  struct jit_desc *jd = new_jit_raw_try(eng, code, bytes, arity, nrefs, refs, orig, false, &err);
+  if (!jd)
+    ERR(err);
+  return jd;
+}
 #endif
 
 /*****************************************************************************/
@@ -2589,6 +2707,9 @@ struct handler {
   jmp_buf           hdl_buf;    /* env storage */
   struct handler   *hdl_old;    /* old handler */
   struct jit_frame *hdl_jf;     /* jit_frame_top when handler was installed */
+#if WANT_JIT_WASM
+  int               hdl_jdepth; /* jit_depth when handler was installed */
+#endif
   NODEPTR           hdl_exn;    /* used temporarily to pass the exception value */
 };
 
@@ -7943,7 +8064,7 @@ gc(struct engine *eng)
     } else {
       *jdp = jd->jd_next;
       if (jd->jd_size > 0) {
-#if HAS_ASM
+#if HAS_ASM || WANT_JIT_WASM
         jit_code_free(eng, jd->jd_code);
 #endif
         FREE(jd->jd_aux);
@@ -10650,10 +10771,16 @@ rnf_rec(struct engine *eng, bits_t *done, NODEPTR n)
     NODEPTR *stk = eng->stack_ptr;
     struct handler *ohdl = eng->cur_handler;
     struct jit_frame *ojf = eng->jit_frame_top;
+#if WANT_JIT_WASM
+    int ojdepth = eng->jit_depth;
+#endif
     eng->rnf_jf = ojf;
     if (MHS_SETJMP(eng->rnf_skip)) {
       eng->stack_ptr = stk;
       eng->jit_frame_top = ojf;
+#if WANT_JIT_WASM
+      eng->jit_depth = ojdepth;
+#endif
       while (eng->cur_handler != ohdl) {
         struct handler *h = eng->cur_handler;
         eng->cur_handler = h->hdl_old;
@@ -13153,12 +13280,18 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       struct handler *h = mmalloc(sizeof *h);
       h->hdl_old = eng->cur_handler;
       h->hdl_jf = eng->jit_frame_top;
+#if WANT_JIT_WASM
+      h->hdl_jdepth = eng->jit_depth;
+#endif
       eng->cur_handler = h;
       NODEPTR *ostack = eng->stack_ptr;      /* old stack pointer */
       if (MHS_SETJMP(h->hdl_buf)) {
         /* An exception occurred: */
         eng->stack_ptr = ostack;
         eng->jit_frame_top = h->hdl_jf;
+#if WANT_JIT_WASM
+        eng->jit_depth = h->hdl_jdepth;
+#endif
         NODEPTR exn = h->hdl_exn;       /* exception value */
         eng->cur_handler = h->hdl_old;       /* reset handler */
         FREE(h);
@@ -14227,7 +14360,29 @@ evali(struct engine *eng, NODEPTR an)
   case D_THID:   RET;
   case D_MVAR:   RET;
   case D_WEAK:   RET;
-  case D_JIT:    ERR("D_JIT in C eval");
+  case D_JIT:
+#if WANT_JIT_WASM
+    {
+      /* See Note [The WebAssembly JIT] in jit_wasm.c. */
+      struct jit_desc *jd = JIT(n);
+      if (STACK_ABOVE(stk) < (stackptr_t)jd->jd_arity)
+        RET;                    /* a partial application */
+      if (!eng->in_js_callback || eng->jit_depth >= JIT_WASM_MAX_DEPTH) {
+        eng->num_jit_orig++;
+        n = jd->jd_orig;        /* outside the scope: the original graph */
+        goto top;
+      }
+      eng->num_jit_calls++;
+      eng->jit_depth++;
+      EV_SAVE();
+      n.node_bits = ((tag_t (*)(struct engine *, tag_t, NODEPTR *))jd->jd_code)(eng, n.node_bits, stk);
+      EV_LOAD();
+      eng->jit_depth--;
+      goto top;
+    }
+#else
+    ERR("D_JIT in C eval");
+#endif
   case D_BADDYN: ERR1("FFI unknown %s", CSTR(n));
 
   /*
@@ -14242,7 +14397,9 @@ evali(struct engine *eng, NODEPTR an)
   case T_A:                CHKARG2; GOIND(y);                                             /* A x y = *y */
   case T_U:                CHKARG2; GOAP(y, x);                                           /* U x y = y x */
   case T_I:                CHKARG1; GOIND(x);                                             /* I x = *x */
+#if !WANT_JIT  /* else evalprimop compiles */
   case T_COMPILE:          CHKARG2; GOIND(y);                                             /* compile d x = *x */
+#endif
   case T_Y:                CHKARG1; GOAP(x, n);                                           /* n@(Y x) = x n */
   case T_B:    { struct node *p0; CHECK(3); ALLOC1(p0); POPARG3; GOAP(x, mk_ap_node(p0, y, z)); }                              /* B x y z = x (y z) */
   /* Under-applied B' x y = B (x y) and Z x y = K (x y) rarely occur during
@@ -16033,6 +16190,10 @@ print_stats(struct engine *eng, size_t file_size, heapoffs_t start_size, counter
         (double)eng->gc_mark_time / 1000,
         (double)eng->gc_scan_time / 1000);
 #if WANT_JIT
+#if WANT_JIT_WASM
+  PRINT("%"PCOMMA"15"PRIcounter" calls of compiled code (%"PCOMMA""PRIcounter" original graphs, %"PCOMMA""PRIcounter" modules loaded in %.3f ms)\n",
+        eng->num_jit_calls, eng->num_jit_orig, jit_wasm_modules, jit_wasm_load_ms);
+#endif
   PRINT("%15.2fs jit compiler expired time = %3.1f%%\n",
         (double)eng->jit_micros / 1e6,
         eng->run_time ? (double)eng->jit_micros / 1e3 / (double)eng->run_time * 100 : 0.0);

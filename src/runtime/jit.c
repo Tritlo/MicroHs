@@ -230,7 +230,9 @@ struct jc_insn {
   const char *cmt;              /* JI_LI: a comment for the listing */
 };
 
-#if defined(__aarch64__)
+#if WANT_JIT_WASM
+/* jit_wasm.c is included below, after the runtime helpers, which it names. */
+#elif defined(__aarch64__)
 #include "jit_arm64.c"
 #elif defined(__x86_64__) && !defined(_WIN32)
 #include "jit_x86_64.c"
@@ -1305,6 +1307,10 @@ static const char *const jc_hname[] = {
   [JH_STACKERR] = "L_evala_stackerr", [JH_DIV0] = "L_evala_raise_div0", [JH_OVF] = "L_evala_raise_ovf",
   [JH_JIT_EVALA] = "L_jit_evala", [JH_JIT_YIELD_LOOP] = "L_jit_yield_loop",
 };
+
+#if WANT_JIT_WASM
+#include "jit_wasm.c"
+#endif
 
 /* A stack slot is given by its distance from the stack pointer, in entries.
  * A node on the stack that is an argument or a field is an application
@@ -3802,7 +3808,7 @@ jc_i(int op, int a, int b, int c, int imm)
   i->imm = imm;
 }
 
-#if !defined(__x86_64__)
+#if !defined(__x86_64__) && !WANT_JIT_WASM
 static void
 jc_i4(int op, int a, int b, int c, int d)
 {
@@ -4416,7 +4422,7 @@ jc_expand(struct jc_block *b)
         I_OP3(JI_SDIV, JR_R0, lhs, rhs);
         break;
       case JD_SREM:
-#if defined(__x86_64__)
+#if defined(__x86_64__) || WANT_JIT_WASM
         /* On x86-64 idiv traps (SIGFPE) on INT64_MIN % -1; JI_SREM handles rhs == -1 -> 0. */
         I_OP3(JI_SREM, JR_R0, lhs, rhs);
 #else
@@ -4431,7 +4437,7 @@ jc_expand(struct jc_block *b)
         jc_width(jc_iwidth(ty));
         break;
       default:
-#if defined(__x86_64__)
+#if defined(__x86_64__) || WANT_JIT_WASM
         I_OP3(JI_UREM, JR_R0, lhs, rhs);
         jc_width(jc_iwidth(ty));
 #else
@@ -5134,7 +5140,9 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
 {
   struct jc_exp *body;
   int arity = jc_peel_lams(expr, &body);
-  bool self_loop = self != JC_NOVAR && arity > 0 && jc_has_tail_self_call(self, arity, body);
+  /* There is no self loop on WebAssembly: it needs a frame chain to repair an
+   * unwind (jit_restore_self_loops), see the protocol of jit_wasm.c. */
+  bool self_loop = !WANT_JIT_WASM && self != JC_NOVAR && arity > 0 && jc_has_tail_self_call(self, arity, body);
   struct jc_env *env = base_env;
 
   memset(&jc_cg, 0, sizeof jc_cg);
@@ -5214,6 +5222,11 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
     if (jc_debug & (JD_ABSTR | JD_ASM))
       jc_list(stderr, all.head);
   }
+#if WANT_JIT_WASM
+  /* The back end declines what it cannot translate yet, after the listing. */
+  if (nbytes < 0)
+    jc_fail(ja_why);
+#endif
   NODEPTR fn = jc_mkjit(code, nbytes, arity, jc_cg.nrefs, jc_cg.refs, orig);
   struct jit_desc *jd = JIT(fn);
   jd->jd_aux2 = (uint16_t)jc_cg.max_push;
