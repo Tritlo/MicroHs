@@ -35,8 +35,9 @@ The C evaluator (the D_JIT case of evali) calls it:
     the node that the function returns.
 
 Every exit that does not come back returns R0 to the evaluator: JH_TOP,
-JH_RET (CPOP2 BASE, LR and RET, which pop the native frame), a tail call
-of compiled code (JB_TAIL_JIT), and a stub (JB_FORWARD).  So a slice check
+JH_RET (a jump on this target, not the pop of the native frame), a tail
+call of compiled code (JB_TAIL_JIT), and a stub (JB_FORWARD).  The front
+end emits no native frame for a nested evaluation (JI_CSUB, JI_UNLINK_JF).  So a slice check
 before such an exit (JB_TAIL_JIT) is not needed: top counts a reduction.
 
 The nested evaluation (JH_JIT_EVALA) is jit_wasm_eval: evali, and then the
@@ -514,12 +515,6 @@ ja_falls_through(const struct jc_insn *i)
   return !(i->op == JI_B || i->op == JI_BR || i->op == JI_RET || i->op == JI_JMP_ABS);
 }
 
-static bool
-ja_is_frame_pop(const struct jc_insn *i, int d)
-{
-  return i->op == JI_CPOP2 && i->a == JR_BASE && i->b == JR_LR && d == 0;
-}
-
 static void
 ja_blocks(const struct jc_insn *is, int n, int nlabels)
 {
@@ -562,7 +557,6 @@ ja_blocks(const struct jc_insn *is, int n, int nlabels)
       switch (x->op) {
       case JI_CPUSH: d++; break;
       case JI_CPOP: d--; break;
-      case JI_CPOP2: if (!ja_is_frame_pop(x, d)) d -= 2; break;
       case JI_CCALL_ARG: if (x->b == 1) d--; break;   /* an argument from the C stack */
       case JI_B: case JI_BCOND: case JI_TBZW: case JI_TBNZW: case JI_CHECK_RNF:
         t = x->imm < 0 || x->imm > nlabels ? -1 : jw.bb_of_label[x->imm];
@@ -630,7 +624,6 @@ ja_insn(const struct jc_insn *x, int j, int *dp)
     ja_jump(j, x->imm, true);
     break;
   case JI_BR:                   /* the code of a stub: go to the function in R0 */
-  case JI_RET:                  /* the inline return of JH_RET */
     ja_return();
     break;
   case JI_JMP_ABS:
@@ -835,18 +828,6 @@ ja_insn(const struct jc_insn *x, int j, int *dp)
     d--;
     GET(JL_CSTK + d);
     SETR(a);
-    break;
-  case JI_CPOP2:
-    if (!ja_is_frame_pop(x, d)) {
-      GET(JL_CSTK + d - 1);
-      SETR(a);
-      GET(JL_CSTK + d - 2);
-      SETR(b);
-      d -= 2;
-    }
-    break;
-  case JI_CSUB:                 /* the native frame of a nested evaluation: none here */
-  case JI_UNLINK_JF:
     break;
   case JI_UBFXW:
     GETR(b);

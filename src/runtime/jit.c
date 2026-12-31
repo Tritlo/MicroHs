@@ -3904,10 +3904,16 @@ jc_x_call(int h)
 
 /* Call L_jit_evala (which pushes a 48-byte struct jit_frame and branches into
  * L_evala_top), record the resched() checkpoint site, and emit the epilogue
- * that pops the remaining 32 bytes and unlinks jit_frame_top. */
+ * that pops the remaining 32 bytes and unlinks jit_frame_top.  The
+ * WebAssembly target has no frame chain and no checkpoint: the nested
+ * evaluation is a call of a C function. */
 static void
 jc_x_jit_evala(int resume_insn, int depth, int cpush, int flags)
 {
+  if (jc_wasm) {
+    jc_x_call(JH_JIT_EVALA);
+    return;
+  }
 #if defined(__x86_64__)
   /* Reserve +16..+47 on C stack before call (which pushes jf_ret_pc at +8;
    * L_jit_evala then pushes jf_saved_rstk at +0, keeping rsp 16-byte aligned). */
@@ -4045,7 +4051,7 @@ jc_expand(struct jc_block *b)
     I_BCOND(b->cond, b->l1);
     break;
   case JB_TAIL_JUMP:
-    if (a == JH_RET) {
+    if (a == JH_RET && !jc_wasm) {     /* the return of L_evala */
       jc_i(JI_CPOP2, JR_BASE, JR_LR, 0, 0);
       jc_i(JI_RET, 0, 0, 0, 0);
     } else {
