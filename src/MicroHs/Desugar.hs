@@ -308,14 +308,6 @@ dsAlt _    (SRec _ : _) _ = impossible
 
 dsBinds :: [EBind] -> Exp -> Exp
 dsBinds [] ret = ret
-{-
-dsBinds ads@(PatBind (ELazy False p) e : ds) ret =
-  -- Turn a strict let/where into a case.
-  -- XXX This does no reordering of bindings.
-  let rest = dsBinds ds ret
-      used = allVarsExp ret ++ allVarsExpr (ELet ads (ETuple []))
-  in  dsCaseExp (getSLoc p) used [dsExpr e] [([dsPat p], const rest)]
--}
 dsBinds ads ret =
   let
     avs = concatMap allVarsBind ads
@@ -328,7 +320,9 @@ dsBinds ads ret =
     gr = map node $ checkDup ds
     asccs = stronglyConnComp gr
     dicts = [ i | b@(Fcn i _) <- ads, isDictBind b ]
-    loop _ [] = ret
+    -- Evaluate the variables of strict bindings first (see TypeCheck.dsPatBind).
+    sret = foldr (eSeq . Var) ret [ i | Fcn i _ <- ads, isPrefixIdent strictPrefixDollar i ]
+    loop _ [] = sret
     loop vs (AcyclicSCC (i, e) : sccs)
       | i `elem` dicts = substExp i e $ loop vs sccs
       | otherwise      = letE i e $ loop vs sccs

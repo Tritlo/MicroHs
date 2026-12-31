@@ -4,3 +4,9 @@
 -1
 -1
 2
+let, no bang: body
+let: forced
+let, unused: forced
+let, constructor: forced
+where: forced
+do let: forced

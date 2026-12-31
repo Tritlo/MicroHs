@@ -2645,7 +2645,20 @@ eProxy i = ESign proxy (EApp proxy (ELit loc (LStr (unQualString $ unIdent i))))
 --   x = y
 --   y = e
 --   ...
+-- A strict binding, !p = e, is turned into s@p = e, where s is a new
+-- variable with strictPrefix.  Unless p is a variable, there is also
+--   s' = case s of p -> ()
+-- Desugar.dsBinds evaluates s and s' before the body, so e is evaluated
+-- and matched against p, as in GHC.
 dsPatBind :: EBind -> T [EBind]
+dsPatBind (PatBind (ELazy False p) e) = do
+  s <- newIdent (getSLoc e) strictPrefix
+  bs <- dsPatBind (PatBind (EAt s p) e)
+  case snd (getAts p) of
+    EVar _ -> return bs
+    p' -> do
+      s' <- newIdent (getSLoc p) strictPrefix
+      return $ bs ++ [Fcn s' $ eEqns [] $ ECase (EVar s) [(p', oneAlt $ ETuple [])]]
 dsPatBind (PatBind p e) = do
   let (xs, p') = getAts p
   (v, ys) <- case xs of

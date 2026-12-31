@@ -215,6 +215,14 @@ instPrefix = "inst"
 uniqIdentSep :: String
 uniqIdentSep = "$"
 
+-- The variables that a strict let/where binding, !p = e, introduces.
+-- Desugar.dsBinds evaluates them before the body.
+strictPrefix :: String
+strictPrefix = "strict"
+
+strictPrefixDollar :: String
+strictPrefixDollar = strictPrefix ++ uniqIdentSep
+
 -- Needed dictionaries
 dictPrefix :: String
 dictPrefix = "dict"
