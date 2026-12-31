@@ -2559,19 +2559,28 @@ static tag_t jit_wasm_eval(struct engine *eng, tag_t n);
 static tag_t jit_wasm_alloc1(struct engine *eng, tag_t r0);
 static void jit_wasm_raise(struct engine *eng, int exn);
 static counter_t jit_wasm_modules;      /* the modules loaded */
+static counter_t jit_wasm_rejected;     /* the modules that the loader rejected */
 static double jit_wasm_load_ms;         /* the time to compile and instantiate them */
 
 EM_JS(int, jit_wasm_load, (const uint8_t *bytes, int len, const int *helpers, int nhelpers, double *ms), {
   var t0 = performance.now();
   var r = -1;
   try {
-    var env = { memory: Module.wasmMemory };
-    for (var i = 0; i < nhelpers; i++)
-      env["h" + i] = Module.wasmTable.get(HEAP32[(helpers >> 2) + i]);
     var mod = new WebAssembly.Module(HEAPU8.subarray(bytes, bytes + len));
-    /* A C function that compiled code calls directly: t<index in the table>. */
+    /* The imports: env.memory; env.h<k>, helper k of eval.c; env.t<index>, the
+     * C function at that index of the table, which compiled code calls directly.
+     * Any other import rejects the module. */
+    var env = {};
     WebAssembly.Module.imports(mod).forEach(function(im) {
-      if (im.name[0] === "t") env[im.name] = Module.wasmTable.get(+im.name.substring(1));
+      var m;
+      if (im.module === "env" && im.name === "memory")
+        env.memory = Module.wasmMemory;
+      else if (im.module === "env" && (m = /^h([0-9]+)$/.exec(im.name)) && +m[1] < nhelpers)
+        env[im.name] = Module.wasmTable.get(HEAP32[(helpers >> 2) + +m[1]]);
+      else if (im.module === "env" && (m = /^t([0-9]+)$/.exec(im.name)) && Module.wasmTable.get(+m[1]))
+        env[im.name] = Module.wasmTable.get(+m[1]);
+      else
+        throw new Error("unknown import " + im.module + "." + im.name);
     });
     var inst = new WebAssembly.Instance(mod, { env: env });
     r = Module.addFunction(inst.exports.f);
@@ -2593,7 +2602,8 @@ jit_code_finish_write(struct engine *eng)
  * 0 calls of compiled code, 1 D_JIT nodes that ran their original graph,
  * 2 modules loaded, 3 nested evaluations, 4 allocation slow paths of compiled
  * code, 5 milliseconds to load the modules, 6 compilations that compile asked
- * for, 7 those declined (compile returned the original node).
+ * for, 7 those declined (compile returned the original node), 8 modules rejected
+ * at load.
  * A double, so that a count is exact beyond 2^31. */
 EMSCRIPTEN_KEEPALIVE double
 mhs_jit_counter(int k)
@@ -2610,6 +2620,7 @@ mhs_jit_counter(int k)
   case 5: return jit_wasm_load_ms;
   case 6: return (double)eng->num_jit_compiles;
   case 7: return (double)eng->num_jit_declined;
+  case 8: return (double)jit_wasm_rejected;
   default: return -1;
   }
 }
@@ -2638,6 +2649,7 @@ new_jit_raw_try(struct engine *eng, const void *code, size_t bytes, uint32_t ari
   int idx = jit_wasm_load(code, (int)bytes, helpers, (int)(sizeof helpers / sizeof helpers[0]), &ms);
   jit_wasm_load_ms += ms;
   if (idx <= 0) {
+    jit_wasm_rejected++;
     FREE(jd);
     if (errp) *errp = "WebAssembly module rejected";
     return NULL;
@@ -16362,6 +16374,7 @@ print_stats(struct engine *eng, size_t file_size, heapoffs_t start_size, counter
         eng->num_jit_evals, eng->num_jit_allocs, jit_gc_stress ? ", each with a collection" : "");
   PRINT("%"PCOMMA"15"PRIcounter" compilations declined (of %"PCOMMA""PRIcounter" that compile asked for)\n",
         eng->num_jit_declined, eng->num_jit_compiles);
+  PRINT("%"PCOMMA"15"PRIcounter" modules rejected at load\n", jit_wasm_rejected);
 #endif
   PRINT("%15.2fs jit compiler expired time = %3.1f%%\n",
         (double)eng->jit_micros / 1e6,
