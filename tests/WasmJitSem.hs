@@ -1,0 +1,279 @@
+-- The semantics of compiled code of the JIT for WebAssembly (emscripten_jit)
+-- against the interpreter.  Each function runs first with its original graph,
+-- which compile needs evaluated.  Then the function that compile returns runs
+-- inside a JavaScript callback, where compiled code runs.  A line gives the
+-- results of the original; it has "compiled:" and the other results when the
+-- two differ.  testwasmjitsem also checks how many functions compiled.
+-- Each function is written so that the operation is in its compiled code, not
+-- in a partial application that the interpreter finishes.
+module WasmJitSem(main) where
+import Control.Exception
+import Data.Bits
+import Data.ByteString(ByteString, pack)
+import Data.Int
+import Data.Word
+import GHC.Wasm.Prim
+import Mhs.Compile
+import Primitives(primDoubleFromInt, primDoubleFromWord, primDoubleFromInt64, primDoubleToInt,
+                  primFloatFromInt, primFloatFromWord, primFloatToInt, primFloatToDouble, primDoubleToFloat,
+                  primInt64ToInt, primWord64ToWord, primWordToWord64, primWordToFloatRaw, primWordFromFloatRaw,
+                  primDoubleTrunc, primDoubleFloor, primDoubleCeil, primDoubleRint,
+                  primFloatTrunc, primFloatFloor, primFloatCeil, primFloatRint, primRnfNoErr)
+import System.IO.Unsafe(unsafePerformIO)
+
+foreign import javascript unsafe "$1()" callJS :: JSVal -> IO ()
+foreign import ccall unsafe "math.h sqrt" c_sqrt :: Double -> Double
+foreign import ccall unsafe "math.h atan2" c_atan2 :: Double -> Double -> Double
+foreign import ccall unsafe "math.h sinf" c_sinf :: Float -> Float
+foreign import ccall unsafe "stdlib.h labs" c_labs :: Int -> Int
+foreign import ccall unsafe "stdlib.h llabs" c_llabs :: Int64 -> Int64
+
+primBSReadKind :: Int -> ByteString -> Int -> IO a
+primBSReadKind = _primitive "BS.read"
+
+inCallback :: IO () -> IO ()
+inCallback act = do
+  cb <- syncCallback act
+  callJS cb
+  freeJSVal cb
+
+tryShow :: Show a => a -> IO String
+tryShow x = do
+  r <- try (evaluate (let s = show x in length s `seq` s))
+  return $ either (\ e -> "<" ++ show (e :: SomeException) ++ ">") id r
+
+-- Run f on the inputs with its original graph; give the action that runs the
+-- compiled f on them inside the callback and prints the line.
+check :: Show b => String -> (a -> b) -> [a] -> IO (IO ())
+check name f xs = do
+  rs <- mapM (tryShow . f) xs
+  let g = compile f
+  return $ do
+    cs <- mapM (tryShow . g) xs
+    putStrLn $ name ++ ": " ++ unwords rs ++ (if cs == rs then "" else "  compiled: " ++ unwords cs)
+
+check2 :: Show c => String -> (a -> b -> c) -> [(a, b)] -> IO (IO ())
+check2 name f xys = do
+  rs <- mapM (\ (x, y) -> tryShow (f x y)) xys
+  let g = compile f
+  return $ do
+    cs <- mapM (\ (x, y) -> tryShow (g x y)) xys
+    putStrLn $ name ++ ": " ++ unwords rs ++ (if cs == rs then "" else "  compiled: " ++ unwords cs)
+
+-- Casts between an Int and an Int64 (JU_CAST, JI_MOVW).  A 32-bit Int stays
+-- sign extended, so the cast must keep the low 32 bits before the division.
+castItoi :: Int64 -> Int
+castItoi x = primInt64ToInt x `quot` 2
+castUtou :: Word64 -> Word
+castUtou x = primWord64ToWord x `quot` 2
+castUtoU :: Word -> Word64
+castUtoU w = primWordToWord64 w `quot` 2
+
+-- Int arithmetic wraps at 32 bits (JI_ADD, JI_SUB, JI_MUL, JI_NEG, JI_NOT).
+iarith :: Int -> Int -> Int
+iarith x y = (x + y) * 3 - x
+ineg :: Int -> Int
+ineg x = 1 + negate x
+inot :: Int -> Int
+inot x = 1 + complement x
+ibits :: Int -> Int -> Int
+ibits x y = (x .&. y) + 2 * (x .|. y) + 3 * xor x y
+i64arith :: Int64 -> Int64 -> Int64
+i64arith x y = (x + y) * 3 - (x .&. y)
+
+-- Division: the guards come first, and a remainder by -1 does not trap
+-- (JI_SDIV, JI_SREM, JI_UDIV, JI_UREM).
+iquot :: Int -> Int -> Int
+iquot x y = 1 + quot x y
+irem :: Int -> Int -> Int
+irem x y = 1 + rem x y
+wquot :: Word -> Word -> Word
+wquot x y = 1 + quot x y
+wrem :: Word -> Word -> Word
+wrem x y = 1 + rem x y
+wlt :: Word -> Word -> Int
+wlt x y = if x < y then 1 else 0
+
+-- Shifts by a register count take it modulo 32, as the evaluator does
+-- (JI_SHL, JI_SAR, JI_SHR); unsafeShift is undefined from 32 on.
+shlI :: Int -> Int -> Int
+shlI x n = 1 + unsafeShiftL x n
+sarI :: Int -> Int -> Int
+sarI x n = 1 + unsafeShiftR x n
+shrW :: Word -> Int -> Word
+shrW x n = 1 + unsafeShiftR x n
+-- Shifts by a constant (JI_SHLI, JI_SARI, JI_SHRI), also of 32 and more.
+shlC :: Int -> Int
+shlC x = 1 + unsafeShiftL x 3 + unsafeShiftL x 33
+sarC :: Int -> Int
+sarC x = 1 + unsafeShiftR x 3 + unsafeShiftR x 35
+shrC :: Word -> Word
+shrC x = 1 + unsafeShiftR x 3 + unsafeShiftR x 34
+
+-- Bit counts (JI_POPCNT, JI_CLZ, JI_CTZ), of an Int and of an Int64.
+bitsI :: Int -> Int
+bitsI x = popCount x + 100 * countLeadingZeros x + 10000 * countTrailingZeros x
+bitsI64 :: Int64 -> Int
+bitsI64 x = popCount x + 100 * countLeadingZeros x + 10000 * countTrailingZeros x
+
+-- Conversions (JI_SCVTF, JI_UCVTF, JI_FCVTZS, JI_FCVT, and the slow path of
+-- TO_INT for a value of 2^63 or more, an infinity, and NaN).
+i2d :: Int -> Double
+i2d x = 1 + primDoubleFromInt x
+w2d :: Word -> Double
+w2d x = 1 + primDoubleFromWord x
+i642d :: Int64 -> Double
+i642d x = 1 + primDoubleFromInt64 x
+i2f :: Int -> Float
+i2f x = 1 + primFloatFromInt x
+w2f :: Word -> Float
+w2f x = 1 + primFloatFromWord x
+d2i :: Double -> Int
+d2i x = 1 + primDoubleToInt x
+f2i :: Float -> Int
+f2i x = 1 + primFloatToInt x
+f2d :: Float -> Double
+f2d x = 1 + primFloatToDouble x
+d2f :: Double -> Float
+d2f x = 1 + primDoubleToFloat x
+
+-- Rounding (JI_FRINTZ, JI_FRINTM, JI_FRINTP, JI_FRINTN): the sum of the four
+-- roundings, as 1000s, 100s, 10s, and 1s.
+roundD :: Double -> Double
+roundD x = 1000 * primDoubleTrunc x + 100 * primDoubleFloor x + 10 * primDoubleCeil x + primDoubleRint x
+roundF :: Float -> Float
+roundF x = 1000 * primFloatTrunc x + 100 * primFloatFloor x + 10 * primFloatCeil x + primFloatRint x
+
+-- The bits of a Float (JU_CAST of toFlt, JI_MOVW of fromFlt).
+fromFlt :: Float -> Word
+fromFlt x = 1 + primWordFromFloatRaw x
+toFlt :: Word -> Float
+toFlt w = 1 + primWordToFloatRaw w
+
+-- Floating point compares with NaN (JI_FCMP), each in compiled code.
+dcmp :: Int -> Double -> Double -> Int
+dcmp k x y = case k of
+  0 -> if x < y then 1 else 0
+  1 -> if x <= y then 1 else 0
+  2 -> if x > y then 1 else 0
+  3 -> if x >= y then 1 else 0
+  4 -> if x == y then 1 else 0
+  _ -> if x /= y then 1 else 0
+fcmp :: Float -> Float -> Int
+fcmp x y = (if x < y then 1 else 0) + (if x == y then 2 else 0)
+-- Float against Double.
+fadd :: Float -> Float -> Float
+fadd x y = 1 + (x + y)
+
+-- Reads of a ByteString (JI_LOADM), of each width, signed and unsigned.
+bsBytes :: ByteString
+bsBytes = pack [0x81, 0xff, 0x7f, 0x80, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0xf8, 0x3f]
+rdW8, rdI8, rdI16, rdI32, rdInt :: Int -> Int
+rdW8 i = 1 + fromIntegral (unsafePerformIO (primBSReadKind 0 bsBytes i) :: Word8)
+rdI8 i = 1 + fromIntegral (unsafePerformIO (primBSReadKind 3 bsBytes i) :: Int8)
+rdI16 i = 1 + fromIntegral (unsafePerformIO (primBSReadKind 4 bsBytes i) :: Int16)
+rdI32 i = 1 + fromIntegral (unsafePerformIO (primBSReadKind 5 bsBytes i) :: Int32)
+rdInt i = 1 + (unsafePerformIO (primBSReadKind 6 bsBytes i) :: Int)
+rdDbl :: Int -> Double
+rdDbl i = 1 + (unsafePerformIO (primBSReadKind 9 bsBytes i) :: Double)
+
+-- The default arm of a case pops the fields of the constructor (JI_ADDSTKW).
+-- With few constructors, the compiler gives every one its own arm.
+data U = U1 Int | U2 Int Int | U3 Int Int Int | U4 Int | U5 Int Int | U6 | U7 Int | U8 Int Int | U9 Int Int Int | U10
+mkU :: Int -> U
+mkU k = case k of { 0 -> U1 5; 1 -> U2 1 2; 2 -> U3 1 2 3; 3 -> U4 4; 4 -> U5 1 2; 5 -> U6; 6 -> U7 1; 7 -> U8 1 2;
+                    8 -> U9 1 2 3; _ -> U10 }
+caseDef :: Int -> Int
+caseDef k = 1 + (case mkU k of { U1 x -> x; U3 a b c -> a + b + c; _ -> 7 })
+
+-- A lifted helper calls the function through its stub (JB_FORWARD, JI_BR).
+stubby :: Int -> Int
+stubby n = if n <= 0 then 1 else helper (n - 1) + helper (n - 2)
+  where helper k = stubby k * 2 + k
+
+-- rnf without errors meets a C call in compiled code (JI_CHECK_RNF taken,
+-- JB_RNF_ABORT): the rnf stops, and the value stays unevaluated.
+rnfC :: Double -> Double
+rnfC x = c_sqrt x + 1
+checkRnf :: IO (IO ())
+checkRnf = do
+  let run f = do
+        let v = f 4
+        primRnfNoErr v `seq` return ()
+        tryShow v
+  r <- run rnfC
+  let g = compile rnfC
+  return $ do
+    c <- run g
+    putStrLn $ "rnfAbort: " ++ r ++ (if c == r then "" else "  compiled: " ++ c)
+
+-- Direct C calls (JI_CCALL_CALL): f64.sqrt, and imports of the types d, f, I, and L.
+ccall :: Double -> Double -> Double
+ccall x y = c_sqrt (x * x + y * y) + c_atan2 y x
+ccallF :: Float -> Float
+ccallF x = c_sinf x + 1
+ccallI :: Int -> Int
+ccallI x = c_labs x + 1
+ccallL :: Int64 -> Int64
+ccallL x = c_llabs x + 1
+
+main :: IO ()
+main = do
+  let nan = 0 / 0 :: Double
+      inf = 1 / 0 :: Double
+      nanF = 0 / 0 :: Float
+  acts <- sequence
+    [ check "castItoi" castItoi [4294967300, -6, 2147483648]
+    , check "castUtou" castUtou [4294967300, 6]
+    , check "castUtoU" castUtoU [maxBound, 6]
+    , check2 "iarith" iarith [(maxBound, 1), (1000000, 1000000), (-5, 3)]
+    , check "ineg" ineg [minBound, 5]
+    , check "inot" inot [0, -1, maxBound]
+    , check2 "ibits" ibits [(0x0f0f0f0f, 0x00ff00ff), (-1, 12345)]
+    , check2 "i64arith" i64arith [(maxBound, 1), (4294967296, 3)]
+    , check2 "iquot" iquot [(7, 2), (-7, 2), (7, 0), (minBound, -1), (minBound, 1)]
+    , check2 "irem" irem [(7, 2), (-7, 2), (7, 0), (minBound, -1)]
+    , check2 "wquot" wquot [(maxBound, 3), (7, 0)]
+    , check2 "wrem" wrem [(maxBound, 7), (7, 0)]
+    , check2 "wlt" wlt [(1, maxBound), (maxBound, 1)]
+    , check2 "shlI" shlI [(1, 0), (1, 31), (1, 32), (1, 33), (3, 40)]
+    , check2 "sarI" sarI [(-8, 1), (-8, 31), (-8, 33), (minBound, 32)]
+    , check2 "shrW" shrW [(maxBound, 1), (maxBound, 31), (maxBound, 33)]
+    , check "shlC" shlC [1, 3, -1]
+    , check "sarC" sarC [-1000, 1000, minBound]
+    , check "shrC" shrC [maxBound, 12345]
+    , check "bitsI" bitsI [0, 1, -1, 0x00f0]
+    , check "bitsI64" bitsI64 [0, -1, 0x100000000, 0x00f0]
+    , check "i2d" i2d [minBound, -1, 5]
+    , check "w2d" w2d [maxBound, 5]
+    , check "i642d" i642d [maxBound, -3]
+    , check "i2f" i2f [maxBound, -1]
+    , check "w2f" w2f [maxBound, 5]
+    , check "d2i" d2i [2.5, -2.5, 2147483647.5, 3e9, -3e9, 1e20, inf, -inf, nan]
+    , check "f2i" f2i [2.5, -2.5, 3e9, 1e20, nanF]
+    , check "f2d" f2d [0.1, nanF]
+    , check "d2f" d2f [0.1, 1e300]
+    , check "roundD" roundD [2.5, -2.5, 3.5, -0.5, 1e300]
+    , check "roundF" roundF [2.5, -2.5, 3.5, -0.5]
+    , check "fromFlt" fromFlt [-1.5, 1.5]
+    , check "toFlt" toFlt [0xbfc00000, 0x3fc00000]
+    , check "dcmp nan 1" (\ k -> dcmp k nan 1) [0 .. 5]
+    , check "dcmp nan nan" (\ k -> dcmp k nan nan) [0 .. 5]
+    , check "dcmp 1 2" (\ k -> dcmp k 1 2) [0 .. 5]
+    , check2 "fcmp" fcmp [(nanF, 1), (1, 2), (2, 2)]
+    , check2 "fadd" fadd [(16777216, 1), (0.1, 0.2)]
+    , check "rdW8" rdW8 [0, 1, 2]
+    , check "rdI8" rdI8 [0, 1, 2]
+    , check "rdI16" rdI16 [0, 1]
+    , check "rdI32" rdI32 [0, 1]
+    , check "rdInt" rdInt [0, 1]
+    , check "rdDbl" rdDbl [1]
+    , check "caseDef" caseDef [0 .. 9]
+    , check "stubby" stubby [0 .. 6]
+    , checkRnf
+    , check2 "ccall" ccall [(3, 4), (1, 1)]
+    , check "ccallF" ccallF [0.5]
+    , check "ccallI" ccallI [-7, minBound]
+    , check "ccallL" ccallL [-5000000000]
+    ]
+  inCallback (sequence_ acts)

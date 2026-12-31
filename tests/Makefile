@@ -121,6 +121,15 @@ testjitwasm:
 	  grep -v '^ ' JitWasm.tmp > JitWasm.out && diff JitWasm.ref JitWasm.out && \
 	  grep -E ' [1-9][0-9,]* calls of compiled code' JitWasm.tmp && rm -f JitWasm.tmp
 
+# The semantics of compiled code of the JIT for WebAssembly against the
+# interpreter (WasmJitSem.ref): each instruction kind runs in compiled code,
+# all 58 functions compile, and no compiled function runs its original graph.
+testwasmjitsem:
+	MHSDIR=.. $(CRMHS) -temscripten_jit WasmJitSem -of.js && node f.js +RTS -v -RTS > WasmJitSem.tmp 2>&1 && \
+	  grep -v '^ ' WasmJitSem.tmp > WasmJitSem.out && diff WasmJitSem.ref WasmJitSem.out && \
+	  grep -E '^ +58 functions compiled' WasmJitSem.tmp && \
+	  grep -E ' calls of compiled code \(0 original graphs, 58 modules' WasmJitSem.tmp && rm -f WasmJitSem.tmp
+
 testjscallback:
 	MHSDIR=.. $(CRMHS) -temscripten JSCallback -of.js && node f.js > JSCallback.out 2>&1 && diff JSCallback.ref JSCallback.out
 
