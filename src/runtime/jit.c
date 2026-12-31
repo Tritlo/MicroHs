@@ -244,6 +244,13 @@ struct jc_insn {
   const char *cmt;              /* JI_LI: a comment for the listing */
 };
 
+/* jc_wasm: expand the instructions for the WebAssembly backend, jit_wasm.c. */
+#if WANT_JIT_WASM
+#define jc_wasm 1
+#else
+#define jc_wasm 0
+#endif
+
 #if WANT_JIT_WASM
 /* jit_wasm.c is included below, after the runtime helpers, which it names. */
 #elif defined(__aarch64__)
@@ -4504,7 +4511,19 @@ jc_expand(struct jc_block *b)
       I_OP2(JI_MOVW, JR_R0, JR_R0);
       jc_width(jc_iwidth(p.ty));
       break;
-    default:                    /* JU_CAST: no code */
+    default:                    /* JU_CAST */
+      /* A 64-bit machine needs no code.  Where an Int has 32 bits, an Int and
+       * a Word stay sign extended in a register: the cast from an Int64 or a
+       * Word64 keeps the low 32 bits, and the cast of a Word to a Word64
+       * zero extends them. */
+      if (jc_wasm && jc_iwidth(JT_INT) == 4) {
+        if (a == T_I64TOI || a == T_U64TOU) {
+          I_OP2(JI_MOVW, JR_R0, JR_R0);
+          jc_width(4);
+        } else if (a == T_UTOU64) {
+          I_OP2(JI_MOVW, JR_R0, JR_R0);
+        }
+      }
       break;
     }
     break;
