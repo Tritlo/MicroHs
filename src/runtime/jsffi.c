@@ -410,12 +410,28 @@ js_throwto(struct engine *eng, struct mthread *mt, NODEPTR exn)
     async_throwto(eng, mt, exn);
 }
 
+/* The count down of a callback.  A callback is not preempted: slice_end() calls
+ * yield() after CALLBACK_SLICE reductions, and yield() in a callback only renews
+ * the count down (js_yield).  With sampling (+RTS -S) the count down is a sample
+ * interval, so that slice_end() takes samples in a callback too.  When a callback
+ * starts (resume), it continues the count down where the last callback left it, so
+ * that callbacks shorter than an interval are sampled as well. */
+static int
+callback_slice(struct engine *eng, int resume)
+{
+#if WANT_SAMPLE
+  if (sample_interval)
+    return resume && eng->js_sample_left > 0 ? eng->js_sample_left : sample_next(eng);
+#endif
+  return CALLBACK_SLICE;
+}
+
 /* yield in a callback (in_js_callback): a callback runs to completion, so there is
  * nothing to switch to; just renew its slice. */
 static void
 js_yield(struct engine *eng)
 {
-  eng->glob_slice = CALLBACK_SLICE;
+  eng->glob_slice = callback_slice(eng, 0);
   eng->num_reductions += eng->glob_slice-1;
 }
 
@@ -672,6 +688,9 @@ run_callback(struct engine *eng, char **msgp, int may_block)
 #if WANT_ERRNO
   int saved_errno = errno;
 #endif
+#if WANT_SAMPLE
+  counter_t saved_ticks = eng->sample_ticks;
+#endif
   jmp_buf saved_sched;
   NODEPTR exn = NIL_NODEPTR;
 
@@ -697,8 +716,11 @@ run_callback(struct engine *eng, char **msgp, int may_block)
   eng->cur_handler = 0;         /* the callback starts without exception handlers */
   eng->cur_rnf = 0;             /* nor is it inside the rnf() of the thread that called JavaScript:
                                  * an exception in the callback must not unwind that (raise_exn) */
-  eng->glob_slice = CALLBACK_SLICE;  /* no preemption: other threads must not run now */
+  eng->glob_slice = callback_slice(eng, 1);  /* no preemption: other threads must not run now */
   eng->num_reductions += eng->glob_slice-1;
+#if WANT_SAMPLE
+  eng->sample_ticks = 0;        /* the samples of the callback, see slice_end() */
+#endif
   eng->in_js_callback++;        /* see throwto() and yield() */
 
   switch (setjmp(eng->sched)) {
@@ -746,6 +768,10 @@ run_callback(struct engine *eng, char **msgp, int may_block)
 
   eng->in_js_callback--;
   eng->num_reductions -= eng->glob_slice;
+#if WANT_SAMPLE
+  eng->js_sample_left = eng->glob_slice;  /* the next callback continues the count down */
+  eng->sample_ticks = saved_ticks;        /* and the time slice of the caller is as it was */
+#endif
   memcpy(&eng->sched, &saved_sched, sizeof(jmp_buf));
   eng->glob_slice = saved_slice;
   eng->cur_handler = saved_handler;

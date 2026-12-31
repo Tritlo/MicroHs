@@ -1946,6 +1946,7 @@ struct engine {
   int             main_started;     /* set when main has started (mhs_main_body) */
   int             main_finished;    /* set when the main thread has finished */
   int             in_js_callback;   /* non-zero while a JavaScript callback runs Haskell */
+  int             js_sample_left;   /* the sample count down where the last callback left it */
   int             js_in_event_loop; /* set while mhs_js_run_threads() runs the threads */
 #endif
 
@@ -4189,7 +4190,13 @@ slice_end(struct engine *eng, NODEPTR n)
       errno = saved_errno;
 #endif
     }
-    if (++eng->sample_ticks * sample_interval < slice && !eng->must_resched) {
+#if defined(__EMSCRIPTEN__)
+    /* A callback yields after as many reductions as without sampling, see run_callback(). */
+    counter_t len = eng->in_js_callback ? CALLBACK_SLICE : slice;
+#else
+    counter_t len = slice;
+#endif
+    if (++eng->sample_ticks * sample_interval < len && !eng->must_resched) {
       /* yield() counts one reduction less than the count down, so this makes
        * the number of reductions the same as without sampling. */
       eng->glob_slice = sample_next(eng);

@@ -169,6 +169,15 @@ testjsshowyield:
 testjsslice:
 	MHSDIR=.. $(CRMHS) -temscripten JSSlice -of.js && node f.js > JSSlice.out 2>&1 && diff JSSlice.ref JSSlice.out
 
+# The sampler (+RTS -S) samples the work done in callbacks, long and short, and a callback
+# does not yield (+RTS -v), as without sampling.  Main does too little to be sampled at
+# this interval, so a report means that the callbacks were.
+testjssample:
+	MHSDIR=.. $(CRMHS) -temscripten JSSample -of.js
+	node f.js +RTS -S1000000 -v -RTS long > JSSample.v 2> JSSample.err && sed -n -e '/^[0-9][0-9]*$$/p' -e 's/^ *\([0-9][0-9]*\) yields .*/\1 yields/p' JSSample.v > JSSample.out && sed -n 's/^sampling: [1-9][0-9]* samples.*/sampled/p' JSSample.err >> JSSample.out
+	node f.js +RTS -S1000000 -RTS short >> JSSample.out 2> JSSample.err && sed -n 's/^sampling: [1-9][0-9]* samples.*/sampled/p' JSSample.err >> JSSample.out
+	diff JSSample.ref JSSample.out && rm -f JSSample.v JSSample.err mhs-sample-*.comb
+
 # The stack of a callback thread that dies of an uncaught exception is not left behind.
 testjsdeepdie:
 	MHSDIR=.. $(CRMHS) -temscripten JSDeepDie -of.js && node f.js > JSDeepDie.out 2>&1 && diff JSDeepDie.ref JSDeepDie.out
