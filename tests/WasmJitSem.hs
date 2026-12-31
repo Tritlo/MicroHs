@@ -242,6 +242,11 @@ specLetArg x y = let t = doubling (x - y) (1 :: Int) in if x > 2 then t + 1 else
 doubling :: Double -> Int -> Double
 doubling d n = if n == 0 then d else doubling (d * 2) (n - 1)
 
+-- Tail calls of compiled code (Note [Tail calls of compiled code] in
+-- jit_wasm.c): a loop of self tail calls, long enough to use up the slice.
+sumLoop :: Int -> Int -> Int
+sumLoop acc n = if n == 0 then acc else acc `seq` sumLoop (acc + n) (n - 1)
+
 main :: IO ()
 main = do
   let nan = 0 / 0 :: Double
@@ -302,6 +307,7 @@ main = do
     , check2Lazy "specArg lazy" specArg [(1, 2), (3, 0.5)]
     , check2 "specLetArg" specLetArg [(1, 2), (3, 0.5)]
     , check2Lazy "specLetArg lazy" specLetArg [(1, 2), (3, 0.5)]
+    , check2 "sumLoop" sumLoop [(0, 100000), (5, 0)]
     , check2 "ccall" ccall [(3, 4), (1, 1)]
     , check "ccallF" ccallF [0.5]
     , check "ccallI" ccallI [-7, minBound]

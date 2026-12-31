@@ -83,6 +83,20 @@ must be the same on every path to an instruction (ja_blocks checks it).
 Control flow is a loop with a block for each basic block; see ja_assemble.
 */
 
+/* Note [Tail calls of compiled code]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A tail call of a compiled function (JB_TAIL_JIT) does not return to the
+evaluator.  It is a return_call of the f of that function, which the module
+imports by its index in the table, as a C function (env.t<index>).  The
+rules of the D_JIT case hold without its tests: compiled code runs only
+inside a callback; the front end emits the tail call only with all the
+arguments, which are on the stack above the same base; the instructions
+have counted the reduction (JI_SUBSIW of the slice) and yield when the
+slice is used up; and a tail call does not change the depth of nested
+calls.  The callee returns to our caller, the evaluator or jit_wasm_eval,
+with the node to continue with.  If the callee is still a forwarding stub,
+it returns the function it forwards to, as before. */
+
 static const char *const ja_rname[JR_NUM] = {
   [JR_R0] = "R0", [JR_R1] = "R1", [JR_R2] = "R2",
   [JR_T0] = "T0", [JR_T1] = "T1", [JR_T2] = "T2", [JR_T3] = "T3",
@@ -265,7 +279,7 @@ jb_name(struct ja_buf *b, const char *s)
 /* Opcodes of WebAssembly. */
 enum {
   W_UNREACHABLE = 0x00, W_BLOCK = 0x02, W_LOOP = 0x03, W_IF = 0x04, W_END = 0x0b,
-  W_BR = 0x0c, W_BR_IF = 0x0d, W_BR_TABLE = 0x0e, W_RETURN = 0x0f, W_CALL = 0x10,
+  W_BR = 0x0c, W_BR_IF = 0x0d, W_BR_TABLE = 0x0e, W_RETURN = 0x0f, W_CALL = 0x10, W_RETURN_CALL = 0x12,
   W_LOCAL_GET = 0x20, W_LOCAL_SET = 0x21, W_LOCAL_TEE = 0x22,
   W_I32_LOAD = 0x28, W_I64_LOAD = 0x29,
   W_I64_LOAD8_S = 0x30, W_I64_LOAD8_U = 0x31, W_I64_LOAD16_S = 0x32, W_I64_LOAD16_U = 0x33,
@@ -765,6 +779,25 @@ ja_order(const struct jc_insn *is, int nlabels)
   }
 }
 
+/* The index of the imported function at index ix of the table of the
+ * runtime: a C function of the type sig (ffi_sig), or compiled code (sig ""),
+ * of the type of f. */
+static uint32_t
+ja_import(uint32_t ix, const char *sig)
+{
+  int k;
+  for (k = 0; k < jw.ncfun && jw.cfun[k].index != ix; k++)
+    ;
+  if (k == jw.ncfun) {
+    if (k >= (int)(sizeof jw.cfun / sizeof jw.cfun[0]))
+      ja_decline("too many imported functions");
+    jw.cfun[k].index = ix;
+    strcpy(jw.cfun[k].sig, sig);
+    jw.ncfun++;
+  }
+  return (uint32_t)(JW_NHELPERS + k);
+}
+
 /* Translate instruction x, in basic block j, at C-stack depth *dp. */
 static void
 ja_insn(const struct jc_insn *x, int j, int *dp)
@@ -800,7 +833,28 @@ ja_insn(const struct jc_insn *x, int j, int *dp)
     break;
   case JI_JMP_ABS:
     switch (x->imm) {
-    case -1:                    /* JB_TAIL_JIT: R0 is the compiled function */
+    case -1:
+      /* JB_TAIL_JIT: R0 is the D_JIT node of the compiled function at index
+       * imm64 of the table.  The instructions have pushed its spine above the
+       * same base and counted the reduction, so it is a tail call of its f,
+       * which returns to our caller.  See Note [Tail calls of compiled code]. */
+      ja_save_state();
+      GET(JL_ENG);
+      GETR(JR_R0);
+      C(W_I32_WRAP_I64);
+      GET(JL_BASE);
+      C(W_RETURN_CALL);
+      jb_u32(&jw.code, ja_import((uint32_t)x->imm64, ""));
+      break;
+    case -2:                    /* JTK_SELF: the same, of the function itself */
+      ja_save_state();
+      GET(JL_ENG);
+      GETR(JR_R0);
+      C(W_I32_WRAP_I64);
+      GET(JL_BASE);
+      C(W_RETURN_CALL);
+      jb_u32(&jw.code, (uint32_t)(JW_NHELPERS + jw.ncfun));
+      break;
     case JH_TOP: case JH_EVALA: case JH_RET: case JH_YIELD:
       ja_return();
       break;
@@ -1187,18 +1241,8 @@ ja_insn(const struct jc_insn *x, int j, int *dp)
     if (strcmp(x->cmt, "sqrt") == 0 && strcmp(sig, "dd") == 0) {
       C(0x9f);                  /* f64.sqrt, as C's sqrt: correctly rounded */
     } else {
-      int k;
-      for (k = 0; k < jw.ncfun && jw.cfun[k].index != (uint32_t)x->imm64; k++)
-        ;
-      if (k == jw.ncfun) {
-        if (k >= (int)(sizeof jw.cfun / sizeof jw.cfun[0]))
-          ja_decline("too many C functions");
-        jw.cfun[k].index = (uint32_t)x->imm64;
-        strcpy(jw.cfun[k].sig, sig);
-        jw.ncfun++;
-      }
       C(W_CALL);
-      jb_u32(&jw.code, (uint32_t)(JW_NHELPERS + k));
+      jb_u32(&jw.code, ja_import((uint32_t)x->imm64, sig));
     }
     switch (sig[0]) {
     case 'd': C(W_I64_REINTERPRET_F64); SETR(JR_R0); break;
@@ -1242,6 +1286,23 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
 
   ja_blocks(is, n, nlabels);
   ja_order(is, nlabels);
+  /* The imported functions first, so that the index of f is known. */
+  for (int i = 0; i < n; i++) {
+    const struct jc_insn *x = &is[i];
+    if (x->op == JI_CCALL_ARG && x->imm2 >= 0 && x->imm2 < JW_MAX_ARGS) {
+      jw.argty[x->imm2] = (char)x->imm;
+    } else if (x->op == JI_CCALL_CALL && x->imm2 <= JW_MAX_ARGS) {
+      char sig[JW_MAX_ARGS + 2];
+      sig[0] = (char)x->imm;
+      memcpy(sig + 1, jw.argty, (size_t)x->imm2);
+      sig[1 + x->imm2] = 0;
+      if (!(strcmp(x->cmt, "sqrt") == 0 && strcmp(sig, "dd") == 0))
+        (void)ja_import((uint32_t)x->imm64, sig);
+    } else if (x->op == JI_JMP_ABS && x->imm == -1) {
+      (void)ja_import((uint32_t)x->imm64, "");
+    }
+  }
+  int nimports = jw.ncfun;
   for (int i = 0; i < n; i++) {
     jw.used |= ja_names(&is[i]);
     jw.written |= ja_writes(&is[i]);
@@ -1313,6 +1374,8 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
     C(W_UNREACHABLE);
   }
   C(W_END);                     /* the function */
+  if (jw.ncfun != nimports)
+    ja_decline("an import that the scan did not find");
   memcpy(&jc_failed, &saved, sizeof(jmp_buf));
 
   /* The module. */
@@ -1329,6 +1392,11 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
   for (int k = 0; k < jw.ncfun; k++) {
     const char *sig = jw.cfun[k].sig;
     int n = (int)strlen(sig) - 1;
+    if (!sig[0]) {              /* compiled code: the type of f */
+      jb_byte(&s, 0x60); jb_u32(&s, 3); jb_byte(&s, WT_I32); jb_byte(&s, WT_I32); jb_byte(&s, WT_I32);
+      jb_u32(&s, 1); jb_byte(&s, WT_I32);
+      continue;
+    }
     jb_byte(&s, 0x60);
     jb_u32(&s, (uint32_t)n);
     for (int i = 0; i < n; i++)

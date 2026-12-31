@@ -1534,6 +1534,8 @@ static struct {
   struct jc_blist code;         /* the blocks */
   struct jc_blist stubs;        /* the blocks of the slow paths, which follow the code */
   int             self_slot;    /* the slot with the function, counted from the first slot */
+  int             self_var;     /* the variable of the function itself, without a self loop, or JC_NOVAR */
+  int             self_arity;
   int             max_push;     /* the most entries pushed below the stack pointer at entry */
   int             depth_base;   /* entries below the entry stack pointer = depth + depth_base */
   int             yield_lbl;    /* shared L_evala_yield stub for TAIL_JIT, or -1 */
@@ -3145,7 +3147,7 @@ jc_tail_compact2(int arity, int depth, struct jc_env *env, int ck, struct jc_exp
   }
 }
 
-enum jc_tail_kind { JTK_TOP, JTK_CON, JTK_JIT, JTK_UNWIND };
+enum jc_tail_kind { JTK_TOP, JTK_CON, JTK_JIT, JTK_UNWIND, JTK_SELF };
 
 /* Compile a tail application f a by allocating only the child cells,
  * overwriting the redex node with (f, a), leaving the redex on top of the
@@ -3153,7 +3155,10 @@ enum jc_tail_kind { JTK_TOP, JTK_CON, JTK_JIT, JTK_UNWIND };
  *  - JTK_CON: push con_n-1 spine cells and return directly via JH_RET;
  *  - JTK_JIT: push tail_n-1 spine cells, check slice, and jump directly to JIT code;
  *  - JTK_UNWIND: pre-push tail_n-1 spine cells and jump to JH_TOP with head in R0;
- *  - JTK_TOP: jump to JH_TOP as usual. */
+ *  - JTK_TOP: jump to JH_TOP as usual;
+ *  - JTK_SELF: as JTK_UNWIND, for a call of the function itself with all its
+ *    arguments; on WebAssembly a tail call of its own f, see
+ *    Note [Tail calls of compiled code] in jit_wasm.c. */
 static void
 jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e,
             enum jc_tail_kind tk, struct jc_exp *head, int tail_n, NODEPTR jit_fn)
@@ -3190,7 +3195,7 @@ jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e,
     jc_load_leaf_to(JR_T1, depth, env, a);
   if (k > 0)
     jc_emit_a(JB_BUMP, k);
-  if (tk == JTK_UNWIND && head->kind == JE_VAR)
+  if ((tk == JTK_UNWIND || tk == JTK_SELF) && head->kind == JE_VAR)
     jc_load_leaf_to(JR_T3, depth, env, head);
   jc_emit_a(JB_OVERWRITE_REDEX, pop);
   switch (tk) {
@@ -3204,6 +3209,12 @@ jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e,
   case JTK_JIT: {
     struct jc_block *tj = jc_emit_a(JB_TAIL_JIT, tail_n);
     tj->imm = jit_fn.node_bits;
+    tj->l1 = jc_yield_lbl();
+    break;
+  }
+  case JTK_SELF: {
+    struct jc_block *tj = jc_emit_a(JB_TAIL_JIT, tail_n);
+    tj->b = 1;                  /* the function itself, in T3 */
     tj->l1 = jc_yield_lbl();
     break;
   }
@@ -3987,6 +3998,11 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
       }
       jc_note_depth(n - entry_arity - jc_cg.depth_base);
       jc_tail_app(arity, depth, env, e, JTK_CON, h, n, NIL_NODEPTR);
+      return;
+    }
+    if (JC_WASM_BLOCKS && h->kind == JE_VAR && h->var == jc_cg.self_var && n == jc_cg.self_arity) {
+      jc_note_depth(n - entry_arity - jc_cg.depth_base);
+      jc_tail_app(arity, depth, env, e, JTK_SELF, h, n, NIL_NODEPTR);
       return;
     }
     if (h->kind == JE_VAR) {
@@ -5000,16 +5016,25 @@ jc_expand(struct jc_block *b)
         I_PUSH(JR_T0);
       }
     }
-    if (a >= 2)
+    if (b->b) {
+      /* The function itself (JTK_SELF): a tail call of its own code on
+       * WebAssembly, and the evaluator elsewhere. */
+      I_MOV(JR_R0, JR_T3);
+      if (!jc_wasm) {
+        jc_x_jump(JH_TOP);
+        break;
+      }
+    } else if (a >= 2) {
       jc_li(JR_R0, b->imm, "D_JIT");
+    }
     jc_i(JI_SUBSIW, JR_SLICE, JR_SLICE, 0, 1);
     I_BCOND(JC_LE, b->l1);
     jwd_count(JWC_TAIL_JIT);
     {
       struct jc_insn *ti = jc_insn(JI_JMP_ABS);
-      ti->imm = -1;
-      ti->imm64 = (uint64_t)(uintptr_t)JIT((NODEPTR){ .node_bits = (tag_t)b->imm })->jd_code;
-      ti->cmt = "jit_code";
+      ti->imm = b->b ? -2 : -1;
+      ti->imm64 = b->b ? 0 : (uint64_t)(uintptr_t)JIT((NODEPTR){ .node_bits = (tag_t)b->imm })->jd_code;
+      ti->cmt = b->b ? "self" : "jit_code";
     }
     break;
   case JB_PUSH_SPINE:
@@ -6032,6 +6057,8 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
   jc_cg.max_push = self_loop ? 1 + arity : (arity == 0 ? 2 : 0);
   jc_cg.depth_base = self_loop ? -arity : 0;
   jc_cg.self_loop = self_loop;
+  jc_cg.self_var = self_loop || arity == 0 ? JC_NOVAR : self;
+  jc_cg.self_arity = arity;
   /* Version 1 of the WebAssembly JIT compiles no function of arity 0: a thunk
    * that overwrites itself is a write to the graph that a restart from the
    * root would repeat. */
