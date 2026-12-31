@@ -4,17 +4,8 @@
 -- code ran.
 module JitWasm where
 import Control.Exception
+import JitWasmRun (inCallback)
 import Mhs.Compile
-import GHC.Wasm.Prim
-
-foreign import javascript unsafe "$1()" callJS :: JSVal -> IO ()
-
--- Run the action inside a synchronous JavaScript callback.
-inCallback :: IO () -> IO ()
-inCallback act = do
-  cb <- syncCallback act
-  callJS cb
-  freeJSVal cb
 
 absdiff :: Int -> Int -> Int
 absdiff x y = if x < y then y - x else x - y
