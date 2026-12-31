@@ -1,7 +1,7 @@
--- JitResched for the JIT for WebAssembly: its main outside a callback, then inside one (see JitWasmRun).
+-- JitResched for the JIT for WebAssembly: its main inside a callback (see JitWasmRun).
 module JitWasmResched(main) where
 import qualified JitResched
 import JitWasmRun
 
 main :: IO ()
-main = twice JitResched.main
+main = inEventCallback JitResched.main

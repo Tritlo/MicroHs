@@ -3,9 +3,14 @@
 #   sh jitwasm.sh 'MHS' TEST[:RTSFLAGS] ...
 # Each TEST is built twice: with emscripten (the interpreter) and with
 # emscripten_jit.  Both must exit with 0, the outputs must be the same, and
-# +RTS -v of the JIT build must count calls of compiled code.  RTSFLAGS ('+' between two flags) are given to
-# the JIT build only, e.g. JitWasmAuto:-j10,2.  With JITGC=1 the JIT build also
-# runs with +RTS -jgc (a collection at each helper call of compiled code).
+# +RTS -v of the JIT build must count calls of compiled code.  If TEST.jitref
+# exists, it has the counts that +RTS -v must report: "compiled N" (functions
+# compiled), "declined N" (compilations that the back end declined), and
+# "rejected N" (modules rejected at load).  So a function that falls back to
+# the interpreter fails the test, although its output stays the same.
+# RTSFLAGS ('+' between two flags) are given to the JIT build only, e.g.
+# JitWasm:-H40k.  With JITGC=1 the JIT build also runs with +RTS -jgc (a
+# collection at each helper call of compiled code).
 mhs=$1
 shift
 fail=0
@@ -27,6 +32,10 @@ for spec in "$@"; do
     echo "$t: the output differs from the interpreter's, see $t.jwdiff"; fail=1
   elif [ -z "$calls" ] || [ "$calls" -eq 0 ]; then
     echo "$t: no compiled code ran"; fail=1
+  elif [ -f $t.jitref ] && ! sed -n -e 's/^ *\([0-9,]*\) functions compiled.*/compiled \1/p' \
+         -e 's/^ *\([0-9,]*\) compilations declined.*/declined \1/p' \
+         -e 's/^ *\([0-9,]*\) modules rejected.*/rejected \1/p' $t.jwjit | tr -d , | diff $t.jitref - > $t.jwdiff; then
+    echo "$t: the counts of the JIT differ from $t.jitref, see $t.jwdiff"; fail=1
   else
     echo "$t: same output as the interpreter, $calls calls of compiled code"
     rm -f $t.jwint $t.jwjit $t.jwout $t.jwdiff

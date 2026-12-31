@@ -131,10 +131,11 @@ testwasmjitsem:
 	  grep -E ' calls of compiled code \(0 original graphs, 69 modules' WasmJitSem.tmp && rm -f WasmJitSem.tmp
 
 # The Jit tests for the JIT for WebAssembly, each inside a callback, against the
-# interpreter (see jitwasm.sh).  JITGC=1 adds the collection stress, +RTS -jgc.
+# interpreter (see jitwasm.sh).  Version 1 compiles only at an explicit compile,
+# so they run without +RTS -j.  JITGC=1 adds the collection stress, +RTS -jgc.
 testjitwasmall:
-	MHSDIR=.. sh jitwasm.sh "$(CRMHS)" JitWasm JitWasmCompile JitWasmAuto:-j10,2 JitWasmSelfLoop:-j10,2 \
-	  JitWasmCCall:-j10,2 JitWasmSeqDiv:-j10,2 JitWasmResched:-j10,2
+	MHSDIR=.. sh jitwasm.sh "$(CRMHS)" JitWasm JitWasmCompile JitWasmAuto JitWasmSelfLoop \
+	  JitWasmCCall JitWasmSeqDiv JitWasmResched
 
 testjscallback:
 	MHSDIR=.. $(CRMHS) -temscripten JSCallback -of.js && node f.js > JSCallback.out 2>&1 && diff JSCallback.ref JSCallback.out

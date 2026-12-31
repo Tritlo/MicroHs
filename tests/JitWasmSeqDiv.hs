@@ -1,7 +1,7 @@
--- JitSeqDiv for the JIT for WebAssembly: its main outside a callback, then inside one (see JitWasmRun).
+-- JitSeqDiv for the JIT for WebAssembly: its main inside a callback (see JitWasmRun).
 module JitWasmSeqDiv(main) where
 import qualified JitSeqDiv
 import JitWasmRun
 
 main :: IO ()
-main = twice JitSeqDiv.main
+main = inEventCallback JitSeqDiv.main

@@ -1,7 +1,7 @@
--- JitSelfLoop for the JIT for WebAssembly: its main outside a callback, then inside one (see JitWasmRun).
+-- JitSelfLoop for the JIT for WebAssembly: its main inside a callback (see JitWasmRun).
 module JitWasmSelfLoop(main) where
 import qualified JitSelfLoop
 import JitWasmRun
 
 main :: IO ()
-main = twice JitSelfLoop.main
+main = inEventCallback JitSelfLoop.main

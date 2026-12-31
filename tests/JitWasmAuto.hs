@@ -1,7 +1,95 @@
--- JitAuto for the JIT for WebAssembly: its main outside a callback, then inside one (see JitWasmRun).
+-- JitAuto for the JIT for WebAssembly, where version 1 compiles only at an
+-- explicit compile: each function runs once, then it is compiled, and the
+-- compiled function runs inside a synchronous JavaScript callback, where
+-- compiled code runs.  The output must be the same as without the JIT.
 module JitWasmAuto(main) where
-import qualified JitAuto
-import JitWasmRun
+import Control.Exception
+import Data.IORef
+import Data.List(sort)
+import JitWasmRun (inCallback)
+import Mhs.Compile (compileIO)
+import System.IO.Unsafe(unsafePerformIO)
+
+nfib :: Int -> Int
+nfib n = if n < 2 then 1 else nfib (n - 1) + nfib (n - 2) + 1
+
+-- A loop.
+sumTo :: Int -> Int -> Int
+sumTo acc n = if n == 0 then acc else let a = acc + n in a `seq` sumTo a (n - 1)
+
+-- Laziness: an infinite list.
+primes :: [Int]
+primes = sieve [2 ..]
+  where sieve (p : xs) = p : sieve [ x | x <- xs, x `rem` p /= 0 ]
+        sieve [] = []
+
+-- Data, with functions that are not tail recursive.
+data T = L | N T Int T
+
+insert :: Int -> T -> T
+insert x L = N L x L
+insert x t@(N l y r) | x < y     = N (insert x l) y r
+                     | x > y     = N l y (insert x r)
+                     | otherwise = t
+
+toList :: T -> [Int]
+toList t = go t []
+  where go L acc = acc
+        go (N l x r) acc = go l (x : go r acc)
+
+-- Sharing: the code must not evaluate a shared expression more often than
+-- the graph does.  expensive counts its evaluations.
+counter :: IORef Int
+counter = unsafePerformIO (newIORef 0)
+
+expensive :: Int -> Int
+expensive x = unsafePerformIO (modifyIORef' counter (+ 1) >> return (x * 3))
+
+-- g x does work, and is a function after that.
+g :: Int -> Int -> Int
+g x = let y = expensive x in \ z -> y + z
+
+shareFun :: Int -> Int
+shareFun a = let f = g a in f 1 + f 2
+
+shareVal :: Int -> Int
+shareVal a = let v = expensive a in v + v
+
+-- An exception from a function that is code by then.
+safeDiv :: Int -> Int -> Int
+safeDiv x y = if y == 0 then error "division by zero" else x `quot` y
+
+-- The work of JitAuto, with the functions as arguments.
+run :: (Int -> Int) -> (Int -> Int -> Int) -> (Int -> T -> T) -> (Int -> Int) -> (Int -> Int)
+    -> (Int -> Int -> Int) -> IO ()
+run nfib' sumTo' insert' shareFun' shareVal' safeDiv' = do
+  print (nfib' 24)
+  print (sumTo' 0 60000)                -- the numbers fit in 32 bits
+  print (take 10 (drop 250 primes))
+  let t = foldr insert' L [ (i * 7919) `rem` 10007 | i <- [1 .. 20000] ]
+  print (sum (toList t), length (toList t))
+  let ss = sort [ show ((i * 7919) `rem` 10007) | i <- [1 .. 5000 :: Int] ]
+  print (sum (map length ss), take 5 ss, lookup "999" (zip ss [1 :: Int ..]))
+  n0 <- readIORef counter
+  print (sum (map shareFun' [1 .. 20000]))
+  n1 <- readIORef counter
+  print (n1 - n0)
+  print (sum (map shareVal' [1 .. 20000]))
+  n2 <- readIORef counter
+  print (n2 - n1)
+  r <- try (evaluate (sum (map (\ i -> safeDiv' 1000 (i - 20000)) [1 .. 30000])))
+  case r of
+    Left (ErrorCall s) -> putStrLn ("caught: " ++ s)
+    Right n            -> print n
+  print (words (unwords (map show [1 .. 3000 :: Int])) == map show [1 .. 3000 :: Int])
 
 main :: IO ()
-main = twice JitAuto.main
+main = do
+  run nfib sumTo insert shareFun shareVal safeDiv
+  cNfib <- compileIO nfib
+  cSumTo <- compileIO sumTo
+  cInsert <- compileIO insert
+  cShareFun <- compileIO shareFun
+  cShareVal <- compileIO shareVal
+  cSafeDiv <- compileIO safeDiv
+  inCallback (run cNfib cSumTo cInsert cShareFun cShareVal cSafeDiv)
