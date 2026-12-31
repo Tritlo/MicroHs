@@ -657,6 +657,7 @@ ja_insn(const struct jc_insn *x, int j, int *dp)
     C(W_I64_EXTEND_I32_U);
     SETR(x->imm == JH_JIT_EVALA ? JR_R0 : JR_R1);
     ja_load_state();
+    jw.cmpk = 0;                /* the native helper changes the flags */
     break;
   case JI_MOV:
     GETR(b);
