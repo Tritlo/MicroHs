@@ -54,6 +54,7 @@
 #define JD_LIFT       8         /* lambda-lifted functions */
 #define JD_ABSTR      16        /* abstract assembly */
 #define JD_ASM        32        /* assembly + machine code */
+#define JD_INVENTORY  64        /* a line for each function: its instructions and helpers, see jc_inventory */
 #define JD_DEFAULT    (JD_DECOMPILE | JD_COMMUTE | JD_LIFT | JD_ABSTR | JD_ASM)
 
 int jit_debug = 0;              /* +RTS -dj[mask] */
@@ -220,6 +221,19 @@ enum jc_iop {
   JI_CCALL_CALL,                /* call C function imm64 (rel branch or scratch reg x16/r11) */
   JI_CCALL_RET                  /* convert C return value of type ty ('d'/'f'/'i'/'u') into JR_R0 */
 };
+
+/* The names of the instructions, for the listings. */
+static const char *const jc_iopname[] = {
+  "LABEL", "LI", "B", "BCOND", "TBZW", "TBNZW", "BR", "BLR", "RET", "JMP_ABS", "CALL_ABS", "MOV", "MOVW",
+  "ADD", "SUB", "MUL", "SDIV", "UDIV", "SREM", "UREM", "AND", "OR", "XOR", "SHL", "SHR", "SAR", "MSUB",
+  "NEG", "NOT", "CLZ", "CTZ", "POPCNT", "ADDI", "SUBI", "SHLI", "SHRI", "SARI", "CMP", "CMPI", "CMNI",
+  "CMPIW", "SUBSIW", "LOAD", "LOADU", "STORE", "LOADM", "STOREM", "PUSH", "POP", "POP2", "CPUSH", "CPOP",
+  "CPOP2", "CSUB", "UNLINK_JF", "UBFXW", "ANDIW_BITS", "ORI1", "BIC1", "SHRIW", "ADDSTKW", "FMOVTO",
+  "FMOVFROM", "FADD", "FSUB", "FMUL", "FDIV", "FNEG", "FRINTZ", "FRINTM", "FRINTP", "FRINTN", "SCVTF",
+  "UCVTF", "FCVTZS", "FCVT", "FCMP", "CHECK_RNF", "EV_SAVE", "EV_LOAD", "CCALL_ARG", "CCALL_CALL",
+  "CCALL_RET",
+};
+_Static_assert(sizeof jc_iopname / sizeof jc_iopname[0] == JI_CCALL_RET + 1, "jc_iopname");
 
 struct jc_insn {
   uint8_t     op;               /* enum jc_iop */
@@ -5114,6 +5128,180 @@ jc_assemble(struct jc_block *blocks, uint8_t **code)
   return ja_assemble(jc_insns, jc_ninsns, jc_cg.next_lbl, code);
 }
 
+/* The registers that an instruction defines and uses, as bits of the
+ * registers R0, R1, R2, T0..T3, for jc_inventory. */
+#define JC_GPRS ((1u << (JR_T3 + 1)) - 1)
+static void
+jc_defuse(const struct jc_insn *i, uint32_t *def, uint32_t *use)
+{
+  uint32_t d = 0, u = 0;
+#define R(r) ((r) <= JR_T3 ? 1u << (r) : 0u)
+  switch (i->op) {
+  case JI_LI: case JI_FMOVFROM: case JI_FCVTZS: case JI_POP: case JI_CPOP:
+    d = R(i->a); break;
+  case JI_TBZW: case JI_TBNZW: case JI_BR: case JI_BLR: case JI_PUSH: case JI_CPUSH: case JI_ADDSTKW:
+  case JI_CMPI: case JI_CMNI: case JI_CMPIW:
+    u = R(i->a); break;
+  case JI_RET: case JI_JMP_ABS:
+    u = R(JR_R0); break;
+  case JI_CALL_ABS:
+    u = R(JR_R0);
+    d = i->imm == JH_JIT_EVALA ? R(JR_R0) : i->imm == JH_ALLOC1_SLOW ? R(JR_R1) : 0;
+    break;
+  case JI_MOV: case JI_MOVW: case JI_NEG: case JI_NOT: case JI_CLZ: case JI_CTZ: case JI_POPCNT:
+  case JI_ADDI: case JI_SUBI: case JI_SHLI: case JI_SHRI: case JI_SARI: case JI_UBFXW: case JI_ANDIW_BITS:
+  case JI_ORI1: case JI_BIC1: case JI_SHRIW: case JI_SUBSIW: case JI_LOAD: case JI_LOADU: case JI_LOADM:
+    d = R(i->a); u = R(i->b); break;
+  case JI_ADD: case JI_SUB: case JI_MUL: case JI_SDIV: case JI_UDIV: case JI_SREM: case JI_UREM:
+  case JI_AND: case JI_OR: case JI_XOR: case JI_SHL: case JI_SHR: case JI_SAR:
+    d = R(i->a); u = R(i->b) | R(i->c); break;
+  case JI_MSUB:
+    d = R(i->a); u = R(i->b) | R(i->c) | R(i->d); break;
+  case JI_CMP: case JI_STORE: case JI_STOREM:
+    u = R(i->a) | R(i->b); break;
+  case JI_POP2: case JI_CPOP2:
+    d = R(i->a) | R(i->b); break;
+  case JI_FMOVTO: case JI_SCVTF: case JI_UCVTF:
+    u = R(i->b); break;
+  case JI_CHECK_RNF:
+    d = R(JR_T1); break;
+  case JI_CCALL_ARG:
+    u = i->b == 0 ? R(JR_R0) : 0; break;
+  case JI_CCALL_RET:
+    d = R(JR_R0); break;
+  default:
+    break;
+  }
+#undef R
+  *def = d;
+  *use = u;
+}
+
+/* +RTS -dj64: one line for each function, for the WebAssembly back end: the
+ * number of each instruction and of each helper; whether the depth of the C
+ * stack (JI_CPUSH, JI_CPOP) is the same on every path to an instruction; and
+ * the registers that are live across a call of a helper that can collect
+ * garbage (a nested evaluation, the allocation slow path), with the number
+ * of such calls. */
+static void
+jc_inventory(FILE *f, struct jc_block *blocks, const struct jc_insn *is, int n, int nlabels, int arity, int nbytes)
+{
+  uint8_t *blk = jc_alloc((size_t)(n + 1));
+  for (struct jc_block *b = blocks; b; b = b->next) {
+    int end = b->next ? b->next->first : n;
+    for (int i = b->first; i < end; i++)
+      blk[i] = b->op;
+  }
+  int *lbl = jc_alloc((size_t)(nlabels + 1) * sizeof(int));
+  int *dep = jc_alloc((size_t)(n + 1) * sizeof(int));
+  uint32_t *live = jc_alloc((size_t)(n + 1) * sizeof(uint32_t));
+  int ops[JI_CCALL_RET + 1] = { 0 }, helpers[16] = { 0 }, jumps[16] = { 0 };
+  for (int l = 0; l <= nlabels; l++)
+    lbl[l] = -1;
+  for (int i = 0; i < n; i++) {
+    ops[is[i].op]++;
+    if (is[i].op == JI_LABEL && is[i].imm >= 0 && is[i].imm <= nlabels)
+      lbl[is[i].imm] = i;
+    if (is[i].op == JI_CALL_ABS && is[i].imm >= 0 && is[i].imm < 16)
+      helpers[is[i].imm]++;
+    if (is[i].op == JI_JMP_ABS)
+      jumps[is[i].imm >= 0 && is[i].imm < 15 ? is[i].imm : 15]++;
+  }
+#define TARGET(x) ((x)->op == JI_B || (x)->op == JI_BCOND || (x)->op == JI_TBZW || (x)->op == JI_TBNZW || \
+                   (x)->op == JI_CHECK_RNF ? ((x)->imm >= 0 && (x)->imm <= nlabels ? lbl[(x)->imm] : -1) : -1)
+#define FALLS(x) ((x)->op != JI_B && (x)->op != JI_BR && (x)->op != JI_RET && (x)->op != JI_JMP_ABS)
+  /* The depth of the C stack, forward. */
+  for (int i = 0; i <= n; i++)
+    dep[i] = -1;
+  bool depth_ok = true;
+  int *work = jc_alloc((size_t)(n + 1) * sizeof(int)), nwork = 0;
+  dep[0] = 0;
+  work[nwork++] = 0;
+  while (nwork > 0) {
+    int i = work[--nwork];
+    const struct jc_insn *x = &is[i];
+    int d = dep[i];
+    if (x->op == JI_CPUSH) d++;
+    else if (x->op == JI_CPOP) d--;
+    else if (x->op == JI_CPOP2 && !(x->a == JR_BASE && x->b == JR_LR && d == 0)) d -= 2;
+    int succ[2] = { FALLS(x) && i + 1 < n ? i + 1 : -1, TARGET(x) };
+    for (int k = 0; k < 2; k++) {
+      int t = succ[k];
+      if (t < 0)
+        continue;
+      if (dep[t] < 0) {
+        dep[t] = d;
+        work[nwork++] = t;
+      } else if (dep[t] != d) {
+        depth_ok = false;
+      }
+    }
+  }
+  /* Liveness of R0..T3, backward, to a fixed point. */
+  for (bool changed = true; changed; ) {
+    changed = false;
+    for (int i = n - 1; i >= 0; i--) {
+      const struct jc_insn *x = &is[i];
+      uint32_t out = 0, def, use;
+      if (FALLS(x) && i + 1 < n)
+        out |= live[i + 1];
+      int t = TARGET(x);
+      if (t >= 0)
+        out |= live[t];
+      jc_defuse(x, &def, &use);
+      uint32_t in = use | (out & ~def);
+      if (in != live[i]) {
+        live[i] = in;
+        changed = true;
+      }
+    }
+  }
+  int across[2][JR_T3 + 1] = { { 0 } }, sites[2] = { 0, 0 };
+  for (int i = 0; i < n; i++) {
+    const struct jc_insn *x = &is[i];
+    if (x->op != JI_CALL_ABS || (x->imm != JH_JIT_EVALA && x->imm != JH_ALLOC1_SLOW))
+      continue;
+    int k = x->imm == JH_JIT_EVALA ? 0 : 1;
+    uint32_t def, use;
+    jc_defuse(x, &def, &use);
+    uint32_t after = i + 1 < n ? live[i + 1] : 0;
+    after &= ~def;
+    sites[k]++;
+    for (int r = 0; r <= JR_T3; r++)
+      if (after & (1u << r))
+        across[k][r]++;
+    if (after) {
+      /* The block of the call, and the registers live across it. */
+      fprintf(f, "JITLIVE %s %s", k ? "alloc1" : "evala", jc_bname[blk[i]]);
+      for (int r = 0; r <= JR_T3; r++)
+        if (after & (1u << r))
+          fprintf(f, " %s", (const char *const[]){ "R0", "R1", "R2", "T0", "T1", "T2", "T3" }[r]);
+      fprintf(f, "\n");
+    }
+  }
+#undef TARGET
+#undef FALLS
+  fprintf(f, "JITINV arity=%d nbytes=%d n=%d depth=%s ops=", arity, nbytes, n, depth_ok ? "same" : "DIFFERS");
+  for (int o = 0; o <= JI_CCALL_RET; o++)
+    if (ops[o])
+      fprintf(f, "%s:%d,", jc_iopname[o], ops[o]);
+  fprintf(f, " calls=");
+  for (int h = 0; h < 16; h++)
+    if (helpers[h])
+      fprintf(f, "%s:%d,", jc_hname[h] ? jc_hname[h] : "?", helpers[h]);
+  fprintf(f, " jumps=");
+  for (int h = 0; h < 16; h++)
+    if (jumps[h])
+      fprintf(f, "%s:%d,", h == 15 ? "jit_code" : jc_hname[h] ? jc_hname[h] : "?", jumps[h]);
+  for (int k = 0; k < 2; k++) {
+    fprintf(f, " live_%s=%d:", k ? "alloc1" : "evala", sites[k]);
+    for (int r = 0; r <= JR_T3; r++)
+      if (across[k][r])
+        fprintf(f, "%s:%d,", (const char *const[]){ "R0", "R1", "R2", "T0", "T1", "T2", "T3" }[r], across[k][r]);
+  }
+  fprintf(f, "\n");
+}
+
 static void
 jc_list(FILE *f, struct jc_block *blocks)
 {
@@ -5214,6 +5402,8 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
     jc_fail("stack too deep");
   uint8_t *code;
   int nbytes = jc_assemble(all.head, &code);
+  if (jc_debug & JD_INVENTORY)
+    jc_inventory(stderr, all.head, jc_insns, jc_ninsns, jc_cg.next_lbl, arity, nbytes);
   if (jc_debug & (JD_LIFT | JD_ABSTR | JD_ASM)) {
     fprintf(stderr, "=== JIT%s%s arity=%d nbytes=%d nrefs=%d ===\n", name != JC_NOVAR ? " " : "",
             name != JC_NOVAR ? jc_varname(name) : "", arity, nbytes, jc_cg.nrefs);

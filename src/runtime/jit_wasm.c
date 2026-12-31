@@ -12,19 +12,6 @@
  * (ja_why), so its node stays interpreted.
  */
 
-/* The names of the instructions, for the listing (+RTS -dj). */
-static const char *const ja_opname[] = {
-  "LABEL", "LI", "B", "BCOND", "TBZW", "TBNZW", "BR", "BLR", "RET", "JMP_ABS", "CALL_ABS", "MOV", "MOVW",
-  "ADD", "SUB", "MUL", "SDIV", "UDIV", "SREM", "UREM", "AND", "OR", "XOR", "SHL", "SHR", "SAR", "MSUB",
-  "NEG", "NOT", "CLZ", "CTZ", "POPCNT", "ADDI", "SUBI", "SHLI", "SHRI", "SARI", "CMP", "CMPI", "CMNI",
-  "CMPIW", "SUBSIW", "LOAD", "LOADU", "STORE", "LOADM", "STOREM", "PUSH", "POP", "POP2", "CPUSH", "CPOP",
-  "CPOP2", "CSUB", "UNLINK_JF", "UBFXW", "ANDIW_BITS", "ORI1", "BIC1", "SHRIW", "ADDSTKW", "FMOVTO",
-  "FMOVFROM", "FADD", "FSUB", "FMUL", "FDIV", "FNEG", "FRINTZ", "FRINTM", "FRINTP", "FRINTN", "SCVTF",
-  "UCVTF", "FCVTZS", "FCVT", "FCMP", "CHECK_RNF", "EV_SAVE", "EV_LOAD", "CCALL_ARG", "CCALL_CALL",
-  "CCALL_RET",
-};
-_Static_assert(sizeof ja_opname / sizeof ja_opname[0] == JI_CCALL_RET + 1, "ja_opname");
-
 static const char *const ja_rname[JR_NUM] = {
   [JR_R0] = "R0", [JR_R1] = "R1", [JR_R2] = "R2",
   [JR_T0] = "T0", [JR_T1] = "T1", [JR_T2] = "T2", [JR_T3] = "T3",
@@ -54,7 +41,7 @@ static const char *ja_why;      /* why the backend declined the function */
 static void
 ja_text(const struct jc_insn *i, char *buf, size_t size)
 {
-  const char *op = i->op <= JI_CCALL_RET ? ja_opname[i->op] : "?";
+  const char *op = i->op <= JI_CCALL_RET ? jc_iopname[i->op] : "?";
   switch (i->op) {
   case JI_LABEL:
     snprintf(buf, size, "L%d:", i->imm);
