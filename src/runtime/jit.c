@@ -4823,9 +4823,8 @@ jc_expand(struct jc_block *b)
     break;
   }
   case JB_ARR_WRITE: {
-#if WANT_JIT_WASM
-    jc_fail("an array write (not in version 1 of the WebAssembly JIT)");
-#endif
+    if (jc_wasm)
+      jc_fail("an array write (not in version 1 of the WebAssembly JIT)");
     if (b->reg == JR_R0)
       I_CPOP(JR_T0);
     else
@@ -4863,10 +4862,9 @@ jc_expand(struct jc_block *b)
     break;
   }
   case JB_BS_WRITE: {
-#if WANT_JIT_WASM
-    jc_fail("a ByteString write (not in version 1 of the WebAssembly JIT)");
-#endif
     int shift, mem_imm, val_ty;
+    if (jc_wasm)
+      jc_fail("a ByteString write (not in version 1 of the WebAssembly JIT)");
     jc_bs_kind_info(b->a, &shift, &mem_imm, &val_ty);
     if (b->reg == JR_R0)
       I_CPOP(JR_T0);
@@ -5382,12 +5380,6 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
   bool self_loop = !WANT_JIT_WASM && self != JC_NOVAR && arity > 0 && jc_has_tail_self_call(self, arity, body);
   struct jc_env *env = base_env;
 
-#if WANT_JIT_WASM
-  /* Version 1 compiles no function of arity 0: a thunk that overwrites itself
-   * is a write to the graph that a restart from the root would repeat. */
-  if (arity == 0)
-    jc_fail("arity 0 (not in version 1 of the WebAssembly JIT)");
-#endif
   memset(&jc_cg, 0, sizeof jc_cg);
   jc_cg.yield_lbl = -1;
   jc_cg.r0_var = JC_NOVAR;
@@ -5398,6 +5390,11 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
   jc_cg.max_push = self_loop ? 1 + arity : (arity == 0 ? 2 : 0);
   jc_cg.depth_base = self_loop ? -arity : 0;
   jc_cg.self_loop = self_loop;
+  /* Version 1 of the WebAssembly JIT compiles no function of arity 0: a thunk
+   * that overwrites itself is a write to the graph that a restart from the
+   * root would repeat. */
+  if (jc_wasm && arity == 0)
+    jc_fail("arity 0 (not in version 1 of the WebAssembly JIT)");
 
   int *params = jc_params(expr, arity);
   int lret = jc_fresh_lbl();
