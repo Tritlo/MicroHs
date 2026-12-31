@@ -12,6 +12,51 @@
  * (ja_why), so its node stays interpreted.
  */
 
+/* Note [The WebAssembly JIT]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The JIT front end (jit.c through jc_expand) makes the same instructions as
+for a native back end, with the shapes of a machine that is not x86-64,
+except that the remainder stays one instruction (JI_SREM, JI_UREM).  This back
+end translates the instructions of one function into one module.
+
+A compiled function is f(eng, node, base) -> node, in the function table.
+node is the D_JIT node at the head of the spine, which the function pushes
+as its own slot (JB_PUSH_SELF_ENTRY); base is the stack pointer at the
+entry of the C evaluator (stk), above which the arguments are (JR_BASE).
+The C evaluator (the D_JIT case of evali) calls it:
+
+  * only while a JavaScript callback runs (eng->in_js_callback), where no
+    reschedule can happen: a yield renews the slice.  Elsewhere, and when
+    jit_depth is at JIT_WASM_MAX_DEPTH, it continues with jd_orig.  So there
+    is no frame chain, no checkpoint, and no resume;
+  * only with all its arguments on the stack, so the underflow return of
+    the native code (JB_UNDERFLOW_RET) is not used here;
+  * after EV_SAVE, and with EV_LOAD after it.  It continues at top with
+    the node that the function returns.
+
+Every exit that does not come back returns R0 to the evaluator: JH_TOP,
+JH_RET (CPOP2 BASE, LR and RET, which pop the native frame), a tail call
+of compiled code (JB_TAIL_JIT), and a stub (JB_FORWARD).  So a slice check
+before such an exit (JB_TAIL_JIT) is not needed: top counts a reduction.
+
+The nested evaluation (JH_JIT_EVALA) is jit_wasm_eval: evali, and then the
+unwinding of L_evala, which leaves the spine of a constructor with fields
+or of a partial application on the stack, and returns its head.  The code
+after it (JB_CASE_TAG, the fields of JB_ARM) needs that spine.
+
+An exception, or an rnf abort, unwinds the WebAssembly frames with longjmp
+(-sSUPPORT_LONGJMP=wasm, target emscripten_jit).  The handler, rnf_rec,
+and run_callback restore jit_depth.
+
+The registers are 64-bit locals.  A node pointer and an Int (32 bits on
+wasm32) are in the low half, an Int sign extended, so that the comparisons
+of 64 bits give the order of 32 bits, signed and unsigned.  A compare
+keeps its operands in two locals; the branch after it computes the
+condition.  The C stack (JI_CPUSH) is a local for each depth, so the depth
+must be the same on every path to an instruction (ja_blocks checks it).
+Control flow is a loop with a block for each basic block; see ja_assemble.
+*/
+
 static const char *const ja_rname[JR_NUM] = {
   [JR_R0] = "R0", [JR_R1] = "R1", [JR_R2] = "R2",
   [JR_T0] = "T0", [JR_T1] = "T1", [JR_T2] = "T2", [JR_T3] = "T3",

@@ -5152,8 +5152,8 @@ jc_defuse(const struct jc_insn *i, uint32_t *def, uint32_t *use)
     u = R(i->a); break;
   case JI_RET: case JI_JMP_ABS:
     u = R(JR_R0); break;
-  case JI_CALL_ABS:
-    u = R(JR_R0);
+  case JI_CALL_ABS:             /* a nested evaluation of R0; the allocation keeps R0 */
+    u = i->imm == JH_JIT_EVALA ? R(JR_R0) : 0;
     d = i->imm == JH_JIT_EVALA ? R(JR_R0) : i->imm == JH_ALLOC1_SLOW ? R(JR_R1) : 0;
     break;
   case JI_MOV: case JI_MOVW: case JI_NEG: case JI_NOT: case JI_CLZ: case JI_CTZ: case JI_POPCNT:
