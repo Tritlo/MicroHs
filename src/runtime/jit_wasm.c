@@ -318,6 +318,10 @@ static struct {
   int *bb_of_label;             /* the basic block that starts at a label */
   int *bb_first;                /* the first instruction of a basic block */
   int *bb_depth;                /* the C-stack depth at the start of a basic block, or -1 if it cannot be reached */
+  bool *bb_falls;               /* the end of the basic block can be reached: it falls through to the next */
+  int *order, norder;           /* the basic blocks that can be reached, in the order of the code */
+  int *pos;                     /* the place of a basic block in order, or -1 */
+  bool loop;                    /* there is a jump back in that order: the code is in a dispatch loop */
   int maxdepth;                 /* the most entries on the C stack */
   int l_pc, l_fd, l_fs;         /* the locals after the C stack: the block to go to, F (f64 x 4), F (f32 x 2) */
   int cmpk;                     /* what the last compare compared: 0 nothing, 1 integers, 2 floating point */
@@ -491,18 +495,31 @@ ja_return(void)
 /* A jump, conditional if cond, from basic block j to the label l.  Forward to
  * a later block it is a br out of the blocks; to this block or an earlier one
  * it sets the block to go to, and goes round the dispatch loop. */
+static void ja_goto(int j, int k, bool cond);
+
 static void
 ja_jump(int j, int l, bool cond)
 {
-  int k = jw.bb_of_label[l];
-  if (k < 0)
+  if (jw.bb_of_label[l] < 0)
     ja_decline("missing label");
+  ja_goto(j, jw.pos[jw.bb_of_label[l]], cond);
+}
+
+/* A jump, conditional if cond, from the basic block at place j of the order
+ * to the one at place k.  Forward it is a br out of the blocks; to this block
+ * or an earlier one it sets the place to go to, and goes round the dispatch
+ * loop. */
+static void
+ja_goto(int j, int k, bool cond)
+{
   if (k > j) {
     C(cond ? W_BR_IF : W_BR);
     jb_u32(&jw.code, (uint32_t)(k - j - 1));
     return;
   }
-  int loop = jw.nbb - 1 - j;    /* the depth of the dispatch loop */
+  if (!jw.loop)
+    ja_decline("a jump back without a loop");
+  int loop = jw.norder - 1 - j; /* the depth of the dispatch loop */
   if (cond) {
     C(W_IF);
     C(WT_VOID);
@@ -592,6 +609,7 @@ ja_blocks(const struct jc_insn *is, int n, int nlabels)
       jw.nbb++;
   jw.bb_first = jc_alloc((size_t)(jw.nbb + 1) * sizeof(int));
   jw.bb_depth = jc_alloc((size_t)(jw.nbb + 1) * sizeof(int));
+  jw.bb_falls = jc_alloc((size_t)(jw.nbb + 1) * sizeof(bool));
   int k = 0;
   jw.bb_first[0] = 0;
   for (int i = 0; i < n; i++) {
@@ -653,6 +671,7 @@ ja_blocks(const struct jc_insn *is, int n, int nlabels)
         break;
       }
     }
+    jw.bb_falls[b] = falls && b + 1 < jw.nbb;
     if (falls && b + 1 < jw.nbb) {
       if (jw.bb_depth[b + 1] < 0) {
         jw.bb_depth[b + 1] = d;
@@ -661,6 +680,88 @@ ja_blocks(const struct jc_insn *is, int n, int nlabels)
         ja_decline("the C-stack depth differs between two paths to a label");
       }
     }
+  }
+}
+
+/* The order of the code: the basic blocks that can be reached, in reverse
+ * postorder from the first.  A jump in it goes forward unless it closes a
+ * loop of the program, so most functions need no dispatch loop.  Each block
+ * visits the targets of its jumps before the block that it falls through to,
+ * which then comes right after it. */
+static void
+ja_order(const struct jc_insn *is, int nlabels)
+{
+  int nbb = jw.nbb;
+  jw.order = jc_alloc((size_t)(nbb + 1) * sizeof(int));
+  jw.pos = jc_alloc((size_t)(nbb + 1) * sizeof(int));
+  int *post = jc_alloc((size_t)(nbb + 1) * sizeof(int));
+  int *stack = jc_alloc((size_t)(nbb + 1) * sizeof(int));
+  int *next = jc_alloc((size_t)(nbb + 1) * sizeof(int));   /* the next instruction to look at, or -1 */
+  int npost = 0, sp = 0;
+  for (int b = 0; b < nbb; b++)
+    jw.pos[b] = -1;
+  /* pos marks a visited block with -2 during the walk. */
+  jw.pos[0] = -2;
+  stack[sp] = 0;
+  next[sp++] = jw.bb_first[0];
+  while (sp > 0) {
+    int b = stack[sp - 1];
+    int t = -1;
+    int i = next[sp - 1];
+    if (i >= 0) {
+      /* The next successor of b: a jump target, then the fall through. */
+      for (; i < jw.bb_first[b + 1]; i++) {
+        const struct jc_insn *x = &is[i];
+        if (x->op == JI_B || x->op == JI_BCOND || x->op == JI_TBZW || x->op == JI_TBNZW || x->op == JI_CHECK_RNF)
+          if (x->imm >= 0 && x->imm <= nlabels && jw.bb_of_label[x->imm] >= 0) {
+            t = jw.bb_of_label[x->imm];
+            i = ja_falls_through(x) ? i + 1 : jw.bb_first[b + 1];
+            break;
+          }
+        if (!ja_falls_through(x)) {
+          i = jw.bb_first[b + 1];
+          break;
+        }
+      }
+      if (t < 0 && i >= jw.bb_first[b + 1]) {
+        if (jw.bb_falls[b])
+          t = b + 1;
+        i = -1;
+      }
+      next[sp - 1] = i;
+    }
+    if (t >= 0) {
+      if (jw.pos[t] == -1) {
+        jw.pos[t] = -2;
+        stack[sp] = t;
+        next[sp++] = jw.bb_first[t];
+      }
+      continue;
+    }
+    if (i < 0) {
+      post[npost++] = b;
+      sp--;
+    }
+  }
+  jw.norder = npost;
+  for (int p = 0; p < npost; p++) {
+    jw.order[p] = post[npost - 1 - p];
+    jw.pos[jw.order[p]] = p;
+  }
+  /* A jump back, or a fall through to an earlier block, needs the loop. */
+  jw.loop = false;
+  for (int p = 0; p < npost; p++) {
+    int b = jw.order[p];
+    for (int i = jw.bb_first[b]; i < jw.bb_first[b + 1]; i++) {
+      const struct jc_insn *x = &is[i];
+      if (x->op == JI_B || x->op == JI_BCOND || x->op == JI_TBZW || x->op == JI_TBNZW || x->op == JI_CHECK_RNF)
+        if (jw.pos[jw.bb_of_label[x->imm]] <= p)
+          jw.loop = true;
+      if (!ja_falls_through(x))
+        break;
+    }
+    if (jw.bb_falls[b] && jw.pos[b + 1] <= p)
+      jw.loop = true;
   }
 }
 
@@ -1140,6 +1241,7 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
   }
 
   ja_blocks(is, n, nlabels);
+  ja_order(is, nlabels);
   for (int i = 0; i < n; i++) {
     jw.used |= ja_names(&is[i]);
     jw.written |= ja_writes(&is[i]);
@@ -1171,35 +1273,45 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
   SETR(JR_DINT);
   I64(MK_DATA_TAG(D_IND));
   SETR(JR_DIND);
-  C(W_LOOP);
-  C(WT_VOID);
-  for (int b = 0; b < jw.nbb; b++) {
+  if (jw.loop) {
+    C(W_LOOP);
+    C(WT_VOID);
+  }
+  for (int p = 0; p < jw.norder; p++) {
     C(W_BLOCK);
     C(WT_VOID);
   }
-  GET(jw.l_pc);
-  C(W_BR_TABLE);
-  jb_u32(f, (uint32_t)jw.nbb);
-  for (int b = 0; b < jw.nbb; b++)
-    jb_u32(f, (uint32_t)b);
-  jb_u32(f, (uint32_t)(jw.nbb - 1));
-  for (int b = 0; b < jw.nbb; b++) {
+  if (jw.loop) {
+    GET(jw.l_pc);
+    C(W_BR_TABLE);
+    jb_u32(f, (uint32_t)jw.norder);
+    for (int p = 0; p < jw.norder; p++)
+      jb_u32(f, (uint32_t)p);
+    jb_u32(f, (uint32_t)(jw.norder - 1));
+  }
+  for (int i = 0; i <= n; i++)
+    ja_offs[i] = 0;
+  for (int p = 0; p < jw.norder; p++) {
+    int b = jw.order[p];
     C(W_END);
     int dep = jw.bb_depth[b];
     jw.cmpk = 0;
     for (int i = jw.bb_first[b]; i < jw.bb_first[b + 1]; i++) {
       ja_offs[i] = f->n;
-      if (dep < 0)
-        continue;               /* it cannot be reached */
-      ja_insn(&is[i], b, &dep);
+      ja_insn(&is[i], p, &dep);
+      if (!ja_falls_through(&is[i]))
+        break;                  /* the rest cannot be reached */
     }
-    if (jw.bb_depth[b] < 0)
-      C(W_UNREACHABLE);
+    /* The basic block after it in the instructions need not be next here. */
+    if (jw.bb_falls[b] && jw.pos[b + 1] != p + 1)
+      ja_goto(p, jw.pos[b + 1], false);
   }
   ja_offs[n] = f->n;
   C(W_UNREACHABLE);             /* the end of the last block */
-  C(W_END);                     /* the loop */
-  C(W_UNREACHABLE);
+  if (jw.loop) {
+    C(W_END);                   /* the loop */
+    C(W_UNREACHABLE);
+  }
   C(W_END);                     /* the function */
   memcpy(&jc_failed, &saved, sizeof(jmp_buf));
 
