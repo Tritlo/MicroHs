@@ -153,7 +153,11 @@ enum jc_cond {
   JC_NUMCOND
 };
 
-/* a, b, c, and d are registers, imm an immediate, an offset, or a label. */
+/* a, b, c, and d are registers, imm an immediate, an offset, or a label.
+ * imm2 of a load or store is the width of what it accesses, in bytes and
+ * negative for a load that sign extends, as imm of JI_LOADM: the size of a
+ * NODEPTR, or of a pointer-sized word of the runtime, or jc_vwidth of the
+ * payload of a value node.  The backends of the 64-bit machines do not need it. */
 enum jc_iop {
   JI_LABEL,                     /* the label imm is here */
   JI_LI,                        /* a := imm64 */
@@ -177,8 +181,8 @@ enum jc_iop {
   JI_CMNI,                      /* compare a and -imm */
   JI_CMPIW,                     /* compare the low 32 bits of a and imm */
   JI_SUBSIW,                    /* the low 32 bits: a := b - imm, and compare the result with 0 */
-  JI_LOAD, JI_LOADU,            /* a := [b + imm]; LOADU for a small negative offset */
-  JI_STORE,                     /* [b + imm] := a */
+  JI_LOAD, JI_LOADU,            /* a := [b + imm]; LOADU for a small negative offset; imm2 the width */
+  JI_STORE,                     /* [b + imm] := a; imm2 the width */
   JI_LOADM,                     /* a := *(width/signed)[b]; imm in {1,2,4,8,-1,-2,-4} */
   JI_STOREM,                    /* *(width)[b] := a; imm in {1,2,4,8} */
   JI_PUSH, JI_POP,              /* push a on, pop a off, the stack */
@@ -1348,14 +1352,14 @@ static const char *const jc_hname[] = {
   B(BUMP)                       /* the block, of a cells, is now used */ \
   /* Unboxed values, in R0 (or reg for IMM / UNBOX_EVALED_*). */ \
   B(IMM)                        /* reg := imm, of type ty */ \
-  B(UNBOX_EVALED_ARG)           /* reg := the unboxed value of parameter b, in slot a, which is evaluated */ \
+  B(UNBOX_EVALED_ARG)           /* reg := the unboxed value of parameter b, in slot a, which is evaluated, of type ty */ \
   B(EVAL_UNBOX_ARG)             /* ditto, fast-path if already value of type ty, else evaluate and update */ \
   B(UNBOX_EVALED_SLOT)          /* the same for a field */ \
   B(EVAL_UNBOX_SLOT) \
   B(UNBOX_EVALED_DIRECT)        /* reg := the unboxed value of slot a, which is evaluated */ \
   B(EVAL_UNBOX_DIRECT)          /* ditto, fast-path if already value of type ty, else evaluate and update */ \
   B(EVAL_UNBOX_R0)              /* R0 := the unboxed value of R0 (fast-path if already value of type ty) */ \
-  B(EVAL_UNBOX)                 /* R0 := the unboxed value of R0, after evaluating it */ \
+  B(EVAL_UNBOX)                 /* R0 := the unboxed value of R0, of type ty, after evaluating it */ \
   B(SAVE)                       /* save R0, the first operand (on C stack if reg == R0, else reg) */ \
   B(ARITH2_IMM)                 /* R0 := R0 op imm, for the primitive a */ \
   B(ARITH2)                     /* R0 := lhs op rhs, for the primitive a; division uses l1 l2 l3 */ \
@@ -2564,9 +2568,9 @@ jc_flip_cond(uint8_t c)
   }
 }
 
-/* Unbox a simple leaf (literal or already-evaluated variable) into reg (JR_R0 or JR_T0). */
+/* Unbox a simple leaf (literal or already-evaluated variable of type ty) into reg (JR_R0 or JR_T0). */
 static void
-jc_unboxed_leaf(int depth, struct jc_env *env, struct jc_exp *e, int reg)
+jc_unboxed_leaf(int depth, struct jc_env *env, struct jc_exp *e, int reg, int ty)
 {
   if (e->kind == JE_LIT) {
     struct jc_block *k = jc_emit_r(JB_IMM, reg);
@@ -2588,6 +2592,7 @@ jc_unboxed_leaf(int depth, struct jc_env *env, struct jc_exp *e, int reg)
   struct jc_block *k = jc_emit_r(ops[v->kind], reg);
   k->a = v->kind == JN_PARAM ? depth + v->ix : depth - 1 - v->ix;
   k->b = v->ix;
+  k->ty = (uint8_t)ty;
   k->var = e->var;
   if (v->kind != JN_DIRECT)
     k->l1 = jc_fresh_lbl();
@@ -2647,14 +2652,14 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
     return jc_unboxed_sd(arity, depth, env, b, ty, save_depth);
   }
   if (e->kind == JE_LIT) {
-    jc_unboxed_leaf(depth, env, e, JR_R0);
+    jc_unboxed_leaf(depth, env, e, JR_R0, ty);
     return env;
   }
   if (e->kind == JE_VAR) {
     struct jc_env *v = jc_lookup(env, e->var);
     if (v && v->kind != JN_REF) {
       if (v->ev) {
-        jc_unboxed_leaf(depth, env, e, JR_R0);
+        jc_unboxed_leaf(depth, env, e, JR_R0, ty);
         return env;
       }
       static const int ops[3] = {
@@ -2673,6 +2678,7 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
     }
     jc_to_r0(arity, depth, env, e);
     k = jc_emit(JB_EVAL_UNBOX);
+    k->ty = (uint8_t)ty;
     k->a = depth;
     k->b = jc_cg.cpush;
     return env;
@@ -2690,7 +2696,7 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
         k->imm = a->bits;
         return env;
       }
-      jc_unboxed_leaf(depth, env, a, JR_T0);
+      jc_unboxed_leaf(depth, env, a, JR_T0, ty0);
       jc_emit_arith2(depth, op, p, 0, JR_T0, b);
       return env;
     }
@@ -2702,7 +2708,7 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
       return env;
     }
     if (jc_is_simple_rhs(env, b)) {
-      jc_unboxed_leaf(depth, env, b, JR_T0);
+      jc_unboxed_leaf(depth, env, b, JR_T0, ty1);
       jc_emit_arith2(depth, op, p, 1, JR_R0, b);
       return env;
     }
@@ -2776,6 +2782,7 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
   }
   jc_to_r0(arity, depth, env, e);
   k = jc_emit(JB_EVAL_UNBOX);
+  k->ty = (uint8_t)ty;
   k->a = depth;
   k->b = jc_cg.cpush;
   return env;
@@ -3125,6 +3132,7 @@ jc_emit_pio_read(int arity, int depth, struct jc_env *env, struct jc_exp *e,
         jc_to_r0(arity, depth, env, e);
         if (mode == JPR_UNBOX) {
           struct jc_block *eb = jc_emit(JB_EVAL_UNBOX);
+          eb->ty = (uint8_t)ty;
           eb->a = depth;
           eb->b = jc_cg.cpush;
         }
@@ -3173,7 +3181,7 @@ jc_emit_cmp(int arity, int depth, struct jc_env *env, enum node_tag op, struct j
   if (b->kind == JE_LIT && p.ty != JT_DBL && p.ty != JT_FLT && jc_is_addimm(b->bits)) {
     jc_emit(JB_CMP_IMM)->imm = b->bits;
   } else if (jc_is_simple_rhs(env, b)) {
-    jc_unboxed_leaf(depth, env, b, JR_T0);
+    jc_unboxed_leaf(depth, env, b, JR_T0, p.ty);
     k = jc_emit(JB_CMP);
     k->ty = p.ty;
     k->b = 1;
@@ -3721,7 +3729,7 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
   }
 
   case JE_LIT:
-    jc_unboxed_leaf(depth, env, e, JR_R0);
+    jc_unboxed_leaf(depth, env, e, JR_R0, e->ty);
     k = jc_emit_a(JB_RETURN_VALUE, depth + arity);
     k->ty = e->ty;
     jc_emit_a(JB_TAIL_JUMP, JH_RET);
@@ -3833,8 +3841,10 @@ jc_li(int r, uint64_t v, const char *cmt)
 #define I_ADDI(rd, rn, imm)  jc_i(JI_ADDI, (rd), (rn), 0, (imm))
 #define I_CMP(rn, rm)        jc_i(JI_CMP, (rn), (rm), 0, 0)
 #define I_CMPI(rn, imm)      jc_i(JI_CMPI, (rn), 0, 0, (imm))
-#define I_LOAD(rt, rn, off)  jc_i(JI_LOAD, (rt), (rn), 0, (off))
-#define I_STORE(rt, rn, off) jc_i(JI_STORE, (rt), (rn), 0, (off))
+#define I_LOAD(rt, rn, off)  jc_i2imm(JI_LOAD, (rt), (rn), (off), WORD)
+#define I_STORE(rt, rn, off) jc_i2imm(JI_STORE, (rt), (rn), (off), WORD)
+#define I_LOADV(rt, rn, off, ty)  jc_i2imm(JI_LOAD, (rt), (rn), (off), jc_vwidth(ty))
+#define I_STOREV(rt, rn, off, ty) jc_i2imm(JI_STORE, (rt), (rn), (off), jc_vwidth(ty) < 0 ? -jc_vwidth(ty) : jc_vwidth(ty))
 #define I_PUSH(rt)           jc_i(JI_PUSH, (rt), 0, 0, 0)
 #define I_POP(rt)            jc_i(JI_POP, (rt), 0, 0, 0)
 #define I_CPUSH(rt)          jc_i(JI_CPUSH, (rt), 0, 0, 0)
@@ -3889,6 +3899,22 @@ jc_x_alloc1(struct jc_block *b)
   I_LABEL(b->l2);
 }
 
+/* The width of the payload of a value node of type ty, for imm2 of a load or
+ * store: an Int, which is sign extended, a pointer, or 8 bytes (a Float is in
+ * the low half). */
+static int
+jc_vwidth(int ty)
+{
+  switch (ty) {
+  case JT_INT:
+    return sizeof(value_t) == 8 ? 8 : -(int)sizeof(value_t);
+  case JT_PTR: case JT_ARR: case JT_FORPTR: case JT_FUNPTR:
+    return (int)sizeof(void *);
+  default:
+    return 8;
+  }
+}
+
 /* Store the unboxed value in R0, of type ty, as a value node at off(rb).
  * An Int has its tag in a register, the others use T2. */
 static void
@@ -3901,7 +3927,7 @@ jc_x_store_value(int ty, int rb, int off)
     jc_li(JR_T2, MK_DATA_TAG(jc_tytag[ty]), names[ty]);
     I_STORE(JR_T2, rb, off);
   }
-  I_STORE(JR_R0, rb, off + ARG_OFF);
+  I_STOREV(JR_R0, rb, off + ARG_OFF, ty);
 }
 
 /* Overwrite the redex at stk[redex_off] with AP(T_RAISE, rts_exn_int(exn)).
@@ -4209,7 +4235,7 @@ jc_expand(struct jc_block *b)
     I_LOAD(b->reg, b->reg, ARG_OFF);
     I_LABEL(b->l1);
     I_LOAD(JR_T1, b->reg, 0);
-    I_LOAD(b->reg, b->reg, ARG_OFF);
+    I_LOADV(b->reg, b->reg, ARG_OFF, ty);   /* the payload, or the node of an indirection */
     I_CMP(JR_T1, JR_DIND);
     I_BCOND(JC_EQ, b->l1);
     break;
@@ -4233,12 +4259,12 @@ jc_expand(struct jc_block *b)
     I_STORE(JR_R0, JR_T1, ARG_OFF);
     I_LABEL(ldone);
     if (!b->l1)
-      I_LOAD(JR_R0, JR_R0, ARG_OFF);
+      I_LOADV(JR_R0, JR_R0, ARG_OFF, ty);
     break;
   }
   case JB_UNBOX_EVALED_DIRECT:
     I_LOAD(b->reg, JR_STK, a * WORD);
-    I_LOAD(b->reg, b->reg, ARG_OFF);
+    I_LOADV(b->reg, b->reg, ARG_OFF, ty);
     break;
   case JB_EVAL_UNBOX_DIRECT: {
     int lslow = jc_fresh_lbl();
@@ -4257,7 +4283,7 @@ jc_expand(struct jc_block *b)
     I_STORE(JR_R0, JR_STK, a * WORD);
     I_LABEL(ldone);
     if (!b->l1)
-      I_LOAD(JR_R0, JR_R0, ARG_OFF);
+      I_LOADV(JR_R0, JR_R0, ARG_OFF, ty);
     break;
   }
   case JB_EVAL_UNBOX_R0: {
@@ -4274,13 +4300,13 @@ jc_expand(struct jc_block *b)
     int r_insn = jc_ninsns;
     jc_x_jit_evala(r_insn, b->a, b->b, 0);
     I_LABEL(ldone);
-    I_LOAD(JR_R0, JR_R0, ARG_OFF);
+    I_LOADV(JR_R0, JR_R0, ARG_OFF, ty);
     break;
   }
   case JB_EVAL_UNBOX: {
     int r_insn = jc_ninsns;
     jc_x_jit_evala(r_insn, b->a, b->b, 0);
-    I_LOAD(JR_R0, JR_R0, ARG_OFF);
+    I_LOADV(JR_R0, JR_R0, ARG_OFF, ty);
     break;
   }
   case JB_SAVE:
@@ -4491,7 +4517,7 @@ jc_expand(struct jc_block *b)
     I_CPOP(JR_T1);
     I_CMP(JR_STK, JR_T1);
     I_BCOND(JC_EQ, b->l1);
-    jc_i(JI_LOADU, JR_R0, JR_T1, 0, -WORD);
+    jc_i2imm(JI_LOADU, JR_R0, JR_T1, -WORD, WORD);
     I_LABEL(b->l1);
     I_MOV(JR_STK, JR_T1);
     I_STORE(JR_R0, JR_STK, a * WORD);
@@ -7115,6 +7141,8 @@ jit_compile(struct engine *eng, NODEPTR f, int debug)
 #undef I_CMPI
 #undef I_LOAD
 #undef I_STORE
+#undef I_LOADV
+#undef I_STOREV
 #undef I_PUSH
 #undef I_CPUSH
 #undef I_CPOP
