@@ -809,23 +809,23 @@ ja_insn(const struct jc_insn *x, int j, int *dp)
     break;
   case JI_PUSH:
     GETR(JR_STK);
-    I64(sizeof(NODEPTR));
+    I64(JC_PTR_SIZE);
     C(W_I64_SUB);
     SETR(JR_STK);
-    ja_store(a, JR_STK, 0, sizeof(NODEPTR));
+    ja_store(a, JR_STK, 0, JC_PTR_SIZE);
     break;
   case JI_POP:
-    ja_load(a, JR_STK, 0, sizeof(NODEPTR));
+    ja_load(a, JR_STK, 0, JC_PTR_SIZE);
     GETR(JR_STK);
-    I64(sizeof(NODEPTR));
+    I64(JC_PTR_SIZE);
     C(W_I64_ADD);
     SETR(JR_STK);
     break;
   case JI_POP2:
-    ja_load(a, JR_STK, 0, sizeof(NODEPTR));
-    ja_load(b, JR_STK, sizeof(NODEPTR), sizeof(NODEPTR));
+    ja_load(a, JR_STK, 0, JC_PTR_SIZE);
+    ja_load(b, JR_STK, JC_PTR_SIZE, JC_PTR_SIZE);
     GETR(JR_STK);
-    I64(2 * sizeof(NODEPTR));
+    I64(2 * JC_PTR_SIZE);
     C(W_I64_ADD);
     SETR(JR_STK);
     break;
@@ -880,7 +880,7 @@ ja_insn(const struct jc_insn *x, int j, int *dp)
   case JI_ADDSTKW:
     GETR(JR_STK);
     ja_getu(a, 4);
-    I64(sizeof(NODEPTR));
+    I64(JC_PTR_SIZE);
     C(W_I64_MUL);
     C(W_I64_ADD);
     SETR(JR_STK);
@@ -1085,7 +1085,7 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
   GET(JL_NODE);
   C(W_I64_EXTEND_I32_U);
   SETR(JR_R0);
-  ja_load(JR_R1, JR_R0, (int)offsetof(struct node, uarg), sizeof(void *));  /* the struct jit_desc */
+  ja_load(JR_R1, JR_R0, (int)offsetof(struct node, uarg), JC_PTR_SIZE);  /* the struct jit_desc */
   GET(JL_BASE);
   C(W_I64_EXTEND_I32_U);
   SETR(JR_BASE);
@@ -1191,6 +1191,7 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
 #undef I64
 #undef MEMARG
 
+#if WANT_JIT_WASM
 /* List instruction i, after ja_assemble. */
 static void
 ja_list_insn(FILE *f, const struct jc_insn *is, int i)
@@ -1329,3 +1330,4 @@ jit_wasm_raise(struct engine *eng, int k)
     stackerr();
   raise_rts(eng, k == 1 ? exn_dividebyzero : exn_overflow);
 }
+#endif

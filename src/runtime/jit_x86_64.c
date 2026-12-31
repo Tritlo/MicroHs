@@ -1266,6 +1266,18 @@ xa_emit(struct xa_buf *b, const struct jc_insn *i)
     return;
   }
 
+#if JIT_WASM_DUMP
+  case JI_COUNT:                /* rcx is free between instructions */
+    xa_begin(b);
+    xa_b(b, 0x48); xa_b(b, 0xB9);
+    xa_u64(b, i->imm64);
+    xa_end(b, "movabs rcx, 0x%"PRIx64, i->imm64);
+    xa_begin(b);
+    xa_b(b, 0x48); xa_b(b, 0xFF); xa_b(b, 0x01);
+    xa_end(b, "inc qword ptr [rcx]");
+    return;
+#endif
+
   case JI_EV_SAVE:
     xa_store64(b, XA_RBP, (int)offsetof(struct engine, stack_ptr), XA_RBX);
     xa_store64(b, XA_RBP, (int)offsetof(struct engine, bump_ptr), XA_R14);

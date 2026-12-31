@@ -219,7 +219,10 @@ enum jc_iop {
   JI_EV_LOAD,                   /* reload pinned evaluator regs from eng after a C call */
   JI_CCALL_ARG,                 /* load C ABI arg a (ty='d'/'f'/'g') from JR_R0 (b=0) or C stack (b=1) */
   JI_CCALL_CALL,                /* call C function imm64 (rel branch or scratch reg x16/r11) */
-  JI_CCALL_RET                  /* convert C return value of type ty ('d'/'f'/'i'/'u') into JR_R0 */
+  JI_CCALL_RET,                 /* convert C return value of type ty ('d'/'f'/'i'/'u') into JR_R0 */
+#if JIT_WASM_DUMP
+  JI_COUNT,                     /* add 1 to the counter at the address imm64 (x86-64) */
+#endif
 };
 
 /* The names of the instructions, for the listings. */
@@ -244,11 +247,36 @@ struct jc_insn {
   const char *cmt;              /* JI_LI: a comment for the listing */
 };
 
-/* jc_wasm: expand the instructions for the WebAssembly backend, jit_wasm.c. */
+#if !defined(JIT_WASM_DUMP)
+#define JIT_WASM_DUMP 0
+#endif
+
+/* jc_wasm: expand the instructions for the WebAssembly backend, jit_wasm.c.
+ * JIT_WASM_DUMP is a native build that expands each compiled function also
+ * for jit_wasm.c and writes the module to a file, see jw_dump.  The widths of
+ * the instructions (imm2) are then those of wasm32, and the self loop is off
+ * for both. */
 #if WANT_JIT_WASM
 #define jc_wasm 1
+#elif JIT_WASM_DUMP
+static bool jc_wasm;            /* the expansion for jit_wasm.c is in progress */
 #else
 #define jc_wasm 0
+#endif
+#if JIT_WASM_DUMP
+#define JC_PTR_SIZE 4
+#define JC_INT_SIZE 4
+#else
+#define JC_PTR_SIZE ((int)sizeof(NODEPTR))
+#define JC_INT_SIZE ((int)sizeof(value_t))
+#endif
+/* Version 1 of the WebAssembly JIT does not compile why. */
+#if WANT_JIT_WASM
+#define jc_wasm_decline(why) jc_fail(why)
+#elif JIT_WASM_DUMP
+#define jc_wasm_decline(why) (jc_cg.wasm_why = (why))
+#else
+#define jc_wasm_decline(why) ((void)0)
 #endif
 
 #if WANT_JIT_WASM
@@ -1331,6 +1359,20 @@ static const char *const jc_hname[] = {
 
 #if WANT_JIT_WASM
 #include "jit_wasm.c"
+#elif JIT_WASM_DUMP
+#define ja_assemble  jw_assemble
+#define ja_offs      jw_offs
+#define ja_regname   jw_regname
+#define ja_cond      jw_cond
+#define ja_list_insn jw_list_insn
+#define ja_list_pool jw_list_pool
+#include "jit_wasm.c"
+#undef ja_assemble
+#undef ja_offs
+#undef ja_regname
+#undef ja_cond
+#undef ja_list_insn
+#undef ja_list_pool
 #endif
 
 /* A stack slot is given by its distance from the stack pointer, in entries.
@@ -1495,6 +1537,9 @@ static struct {
   int             r0_var;       /* variable whose unboxed value is currently live in JR_R0, or JC_NOVAR */
   int             cpush;        /* current number of JB_SAVE unboxed words on C stack */
   bool            self_loop;    /* true if compiling a self-loop */
+#if JIT_WASM_DUMP
+  const char     *wasm_why;     /* why there is no WebAssembly form */
+#endif
   struct jc_site_rec *sites;    /* call sites for on-demand resched() checkpointing */
   int             nsites, maxsites;
 } jc_cg;
@@ -3879,8 +3924,8 @@ jc_li(int r, uint64_t v, const char *cmt)
 #define I_ADDI(rd, rn, imm)  jc_i(JI_ADDI, (rd), (rn), 0, (imm))
 #define I_CMP(rn, rm)        jc_i(JI_CMP, (rn), (rm), 0, 0)
 #define I_CMPI(rn, imm)      jc_i(JI_CMPI, (rn), 0, 0, (imm))
-#define I_LOAD(rt, rn, off)  jc_i2imm(JI_LOAD, (rt), (rn), (off), WORD)
-#define I_STORE(rt, rn, off) jc_i2imm(JI_STORE, (rt), (rn), (off), WORD)
+#define I_LOAD(rt, rn, off)  jc_i2imm(JI_LOAD, (rt), (rn), (off), JC_PTR_SIZE)
+#define I_STORE(rt, rn, off) jc_i2imm(JI_STORE, (rt), (rn), (off), JC_PTR_SIZE)
 #define I_LOADV(rt, rn, off, ty)  jc_i2imm(JI_LOAD, (rt), (rn), (off), jc_vwidth(ty))
 #define I_STOREV(rt, rn, off, ty) jc_i2imm(JI_STORE, (rt), (rn), (off), jc_vwidth(ty) < 0 ? -jc_vwidth(ty) : jc_vwidth(ty))
 #define I_PUSH(rt)           jc_i(JI_PUSH, (rt), 0, 0, 0)
@@ -3892,10 +3937,29 @@ jc_li(int r, uint64_t v, const char *cmt)
 #define CELL                 ((int)NODE_SIZE)
 #define ARG_OFF              ((int)offsetof(struct node, uarg))
 
+#if JIT_WASM_DUMP
+/* JIT_WASM_DUMP: the native code of a function that has a WebAssembly form
+ * counts the events that cost time on that target, see jwd_report. */
+enum { JWC_ENTRY, JWC_EVAL, JWC_ALLOC1, JWC_TAIL_JIT, JWC_FORWARD, JWC_TOP, JWC_RET, JWC_OTHER, JWC_NUM };
+static uint64_t jwd_counts[JWC_NUM];
+static bool jwd_counting;       /* the function has a WebAssembly form */
+
+static void
+jwd_count(int k)
+{
+  if (jwd_counting && !jc_wasm)
+    jc_insn(JI_COUNT)->imm64 = (uint64_t)(uintptr_t)&jwd_counts[k];
+}
+#else
+#define jwd_count(k) ((void)0)
+#endif
+
 /* Call, or jump to, a runtime helper. */
 static void
 jc_x_call(int h)
 {
+  if (h == JH_JIT_EVALA || h == JH_ALLOC1_SLOW)
+    jwd_count(h == JH_JIT_EVALA ? JWC_EVAL : JWC_ALLOC1);
   struct jc_insn *i = jc_insn(JI_CALL_ABS);
   i->imm = h;
   i->imm64 = (uint64_t)(uintptr_t)evala_jit_helpers[h];
@@ -3927,6 +3991,7 @@ jc_x_jit_evala(int resume_insn, int depth, int cpush, int flags)
 static void
 jc_x_jump(int h)
 {
+  jwd_count(h == JH_TOP ? JWC_TOP : h == JH_RET ? JWC_RET : JWC_OTHER);
   struct jc_insn *i = jc_insn(JI_JMP_ABS);
   i->imm = h;
   i->imm64 = (uint64_t)(uintptr_t)evala_jit_helpers[h];
@@ -3952,9 +4017,9 @@ jc_vwidth(int ty)
 {
   switch (ty) {
   case JT_INT:
-    return sizeof(value_t) == 8 ? 8 : -(int)sizeof(value_t);
+    return JC_INT_SIZE == 8 ? 8 : -JC_INT_SIZE;
   case JT_PTR: case JT_ARR: case JT_FORPTR: case JT_FUNPTR:
-    return (int)sizeof(void *);
+    return JC_PTR_SIZE;
   default:
     return 8;
   }
@@ -3964,7 +4029,7 @@ jc_vwidth(int ty)
 static int
 jc_iwidth(int ty)
 {
-  return ty == JT_INT ? (int)sizeof(value_t) : 0;
+  return ty == JT_INT ? JC_INT_SIZE : 0;
 }
 
 /* Set imm2 of the last instruction, its width. */
@@ -4052,6 +4117,7 @@ jc_expand(struct jc_block *b)
     break;
   case JB_TAIL_JUMP:
     if (a == JH_RET && !jc_wasm) {     /* the return of L_evala */
+      jwd_count(JWC_RET);
       jc_i(JI_CPOP2, JR_BASE, JR_LR, 0, 0);
       jc_i(JI_RET, 0, 0, 0, 0);
     } else {
@@ -4184,6 +4250,7 @@ jc_expand(struct jc_block *b)
     if (b->a) {
       I_LOAD(JR_R1, JR_R0, ARG_OFF);
       I_LOAD(JR_R2, JR_R1, (int)offsetof(struct jit_desc, jd_code));
+      jwd_count(JWC_FORWARD);
       jc_i(JI_BR, JR_R2, 0, 0, 0);
     }
     break;
@@ -4602,7 +4669,7 @@ jc_expand(struct jc_block *b)
     I_CPOP(JR_T1);
     I_CMP(JR_STK, JR_T1);
     I_BCOND(JC_EQ, b->l1);
-    jc_i2imm(JI_LOADU, JR_R0, JR_T1, -WORD, WORD);
+    jc_i2imm(JI_LOADU, JR_R0, JR_T1, -WORD, JC_PTR_SIZE);
     I_LABEL(b->l1);
     I_MOV(JR_STK, JR_T1);
     I_STORE(JR_R0, JR_STK, a * WORD);
@@ -4720,6 +4787,7 @@ jc_expand(struct jc_block *b)
       jc_li(JR_R0, b->imm, "D_JIT");
     jc_i(JI_SUBSIW, JR_SLICE, JR_SLICE, 0, 1);
     I_BCOND(JC_LE, b->l1);
+    jwd_count(JWC_TAIL_JIT);
     {
       struct jc_insn *ti = jc_insn(JI_JMP_ABS);
       ti->imm = -1;
@@ -5152,12 +5220,352 @@ jc_mkjit(const uint8_t *code, int nbytes, int arity, int nrefs, const NODEPTR *r
   return n;
 }
 
+#if JIT_WASM_DUMP
+/* JIT_WASM_DUMP: expand each function also for jit_wasm.c, assemble it, and
+ * write the module to the directory $MHS_WASM_DUMP, with lines in index.txt:
+ *   F compilation function ok|no bytes instructions why
+ *   G compilation function the calls that can collect garbage with a live node pointer
+ *   C compilation ok|no why                (at the end of a compilation)
+ *   H compilation the totals of jwd_gc_live */
+static FILE *jwd_index;
+static const char *jwd_dir;
+static long jwd_comp, jwd_seq;
+static char jwd_gcnote[2048];
+static int jwd_gcsites, jwd_gclive, jwd_gcptr;
+
+/* What a register or a C stack slot holds, as far as the instructions show. */
+enum { JWK_NONE = 1, JWK_CONST = 2, JWK_VAL = 4, JWK_PTR = 8, JWK_FRESH = 16 };
+
+static bool
+jwd_ends(int op)
+{
+  return op == JI_B || op == JI_RET || op == JI_BR || op == JI_JMP_ABS;
+}
+
+static int
+jwd_target(const struct jc_insn *i, const int *lbl)
+{
+  switch (i->op) {
+  case JI_B: case JI_BCOND: case JI_TBZW: case JI_TBNZW: case JI_CHECK_RNF:
+    return lbl[i->imm];
+  default:
+    return -1;
+  }
+}
+
+/* The registers R0..T3 that instruction i reads and writes. */
+static void
+jwd_usedef(const struct jc_insn *i, uint32_t *use, uint32_t *def)
+{
+#define R(r) ((r) < JR_BASE ? 1u << (r) : 0u)
+  uint32_t u = 0, d = 0;
+  switch (i->op) {
+  case JI_LI: case JI_FMOVFROM: case JI_FCVTZS: case JI_POP: case JI_CPOP:
+    d = R(i->a); break;
+  case JI_POP2:
+    d = R(i->a) | R(i->b); break;
+  case JI_TBZW: case JI_TBNZW: case JI_CMPI: case JI_CMNI: case JI_CMPIW: case JI_ADDSTKW:
+  case JI_CPUSH: case JI_PUSH:
+    u = R(i->a); break;
+  case JI_CMP: case JI_STORE: case JI_STOREM:
+    u = R(i->a) | R(i->b); break;
+  case JI_BR:
+    u = R(JR_R0); break;
+  case JI_JMP_ABS:
+    u = i->imm == JH_STACKERR || i->imm == JH_DIV0 || i->imm == JH_OVF ? 0 : R(JR_R0); break;
+  case JI_CALL_ABS:             /* alloc1 does not read R0 */
+    u = i->imm == JH_JIT_EVALA ? R(JR_R0) : 0;
+    d = i->imm == JH_JIT_EVALA ? R(JR_R0) : R(JR_R1);
+    break;
+  case JI_MOV: case JI_MOVW: case JI_NEG: case JI_NOT: case JI_CLZ: case JI_CTZ: case JI_POPCNT:
+  case JI_ADDI: case JI_SUBI: case JI_SHLI: case JI_SHRI: case JI_SARI: case JI_SUBSIW:
+  case JI_LOAD: case JI_LOADU: case JI_LOADM: case JI_UBFXW: case JI_ANDIW_BITS: case JI_ORI1:
+  case JI_BIC1: case JI_SHRIW:
+    d = R(i->a); u = R(i->b); break;
+  case JI_ADD: case JI_SUB: case JI_MUL: case JI_SDIV: case JI_UDIV: case JI_SREM: case JI_UREM:
+  case JI_AND: case JI_OR: case JI_XOR: case JI_SHL: case JI_SHR: case JI_SAR:
+    d = R(i->a); u = R(i->b) | R(i->c); break;
+  case JI_MSUB:
+    d = R(i->a); u = R(i->b) | R(i->c) | R(i->d); break;
+  case JI_FMOVTO: case JI_SCVTF: case JI_UCVTF:
+    u = R(i->b); break;
+  default:
+    break;
+  }
+#undef R
+  *use = u;
+  *def = d;
+}
+
+/* The kinds after instruction i, at C stack depth dep, from the kinds before it. */
+static void
+jwd_kinds(const struct jc_insn *i, int dep, const uint8_t *in, uint8_t *out, int nk)
+{
+  uint32_t use, def;
+  memcpy(out, in, (size_t)nk);
+  jwd_usedef(i, &use, &def);
+  for (int r = 0; r < JR_BASE; r++)
+    if (def & (1u << r))
+      out[r] = JWK_VAL;
+#define KIND(r) ((r) == JR_DINT || (r) == JR_DIND ? JWK_CONST : (r) < JR_BASE ? in[r] : JWK_VAL)
+  switch (i->op) {
+  case JI_LI: out[i->a] = JWK_CONST; break;
+  case JI_MOV: case JI_ORI1: case JI_BIC1: if (i->a < JR_BASE) out[i->a] = (uint8_t)KIND(i->b); break;
+  case JI_LOAD: case JI_LOADU: if (i->a < JR_BASE && i->imm2 == JC_PTR_SIZE) out[i->a] = JWK_PTR; break;
+  case JI_ADDI: if (i->a < JR_BASE && i->b == JR_BUMP) out[i->a] = JWK_FRESH; break;
+  case JI_POP: out[i->a] = JWK_PTR; break;
+  case JI_POP2: out[i->a] = out[i->b] = JWK_PTR; break;
+  case JI_CPUSH: out[JR_BASE + dep] = (uint8_t)KIND(i->a); break;
+  case JI_CPOP: out[i->a] = in[JR_BASE + dep - 1]; break;
+  case JI_CHECK_RNF: out[JR_T1] = JWK_NONE; break;            /* the native code changes T1 */
+  case JI_CALL_ABS:             /* what the native helper does not keep */
+    if (i->imm == JH_JIT_EVALA) {
+      out[JR_R0] = JWK_PTR;
+      out[JR_R1] = out[JR_R2] = out[JR_T0] = out[JR_T1] = out[JR_T2] = out[JR_T3] = JWK_NONE;
+    } else {
+      out[JR_R1] = JWK_FRESH;
+      out[JR_R2] = out[JR_T3] = JWK_NONE;
+    }
+    break;
+  default: break;
+  }
+#undef KIND
+}
+
+/* The values that live across each call that can collect garbage (a nested
+ * evaluation, the slow path of an allocation): a register of R0..T3 or a C
+ * stack slot that a path from the call reads before it writes it.  Its kind
+ * comes from the instructions that can write it last.  A node pointer (a
+ * pointer-sized load, a pop, the result of a call) or a new cell, live across
+ * such a call, is in jwd_gcnote. */
+static void
+jwd_gc_live(const struct jc_insn *is, int n, int nlabels)
+{
+  int *lbl = jc_alloc((size_t)(nlabels + 1) * sizeof(int));
+  int *dep = jc_alloc((size_t)(n + 1) * sizeof(int));
+  for (int k = 0; k < n; k++)
+    if (is[k].op == JI_LABEL)
+      lbl[is[k].imm] = k;
+  /* The C stack depth, forward; jit_wasm.c checks that it is the same on every path. */
+  int ncs = 0;
+  for (int k = 0; k < n; k++)
+    dep[k] = -1;
+  dep[0] = 0;
+  for (bool changed = true; changed; ) {
+    changed = false;
+    for (int k = 0; k < n; k++) {
+      if (dep[k] < 0)
+        continue;
+      int d = dep[k] + (is[k].op == JI_CPUSH) - (is[k].op == JI_CPOP);
+      if (d > ncs)
+        ncs = d;
+      int succ[2] = { !jwd_ends(is[k].op) && k + 1 < n ? k + 1 : -1, jwd_target(&is[k], lbl) };
+      for (int s = 0; s < 2; s++)
+        if (succ[s] >= 0 && dep[succ[s]] < 0)
+          dep[succ[s]] = d, changed = true;
+    }
+  }
+  if (ncs > 64)
+    jc_fail("C stack deeper than 64");
+  /* Liveness, backward. */
+  uint32_t *lr = jc_alloc((size_t)(n + 1) * sizeof(uint32_t));
+  uint64_t *lc = jc_alloc((size_t)(n + 1) * sizeof(uint64_t));
+  memset(lr, 0, (size_t)(n + 1) * sizeof(uint32_t));
+  memset(lc, 0, (size_t)(n + 1) * sizeof(uint64_t));
+  for (bool changed = true; changed; ) {
+    changed = false;
+    for (int k = n - 1; k >= 0; k--) {
+      uint32_t outr = 0, use, def;
+      uint64_t outc = 0, cuse = 0, cdef = 0;
+      if (!jwd_ends(is[k].op) && k + 1 < n)
+        outr |= lr[k + 1], outc |= lc[k + 1];
+      int t = jwd_target(&is[k], lbl);
+      if (t >= 0)
+        outr |= lr[t], outc |= lc[t];
+      jwd_usedef(&is[k], &use, &def);
+      if (is[k].op == JI_CPUSH && dep[k] >= 0)
+        cdef = 1ull << dep[k];
+      if (is[k].op == JI_CPOP && dep[k] > 0)
+        cuse = 1ull << (dep[k] - 1);
+      uint32_t inr = (outr & ~def) | use;
+      uint64_t inc = (outc & ~cdef) | cuse;
+      if (inr != lr[k] || inc != lc[k])
+        lr[k] = inr, lc[k] = inc, changed = true;
+    }
+  }
+  /* Kinds, forward. */
+  int nk = JR_BASE + ncs;
+  uint8_t *kin = jc_alloc((size_t)(n + 1) * (size_t)nk);
+  uint8_t *tmp = jc_alloc((size_t)nk);
+  memset(kin, 0, (size_t)(n + 1) * (size_t)nk);
+  for (int r = 0; r < nk; r++)
+    kin[r] = JWK_NONE;
+  kin[JR_R0] = JWK_PTR;         /* the node */
+  kin[JR_R1] = JWK_VAL;         /* its struct jit_desc */
+  for (bool changed = true; changed; ) {
+    changed = false;
+    for (int k = 0; k < n; k++) {
+      if (dep[k] < 0)
+        continue;
+      jwd_kinds(&is[k], dep[k], &kin[(size_t)k * nk], tmp, nk);
+      int succ[2] = { !jwd_ends(is[k].op) && k + 1 < n ? k + 1 : -1, jwd_target(&is[k], lbl) };
+      for (int s = 0; s < 2; s++)
+        for (int r = 0; succ[s] >= 0 && r < nk; r++) {
+          uint8_t *p = &kin[(size_t)succ[s] * nk + r];
+          if ((*p | tmp[r]) != *p)
+            *p |= tmp[r], changed = true;
+        }
+    }
+  }
+  /* The calls. */
+  size_t len = 0;
+  jwd_gcnote[0] = 0;
+  for (int k = 0; k + 1 < n; k++) {
+    if (is[k].op != JI_CALL_ABS || dep[k] < 0)
+      continue;
+    bool eval = is[k].imm == JH_JIT_EVALA;
+    uint32_t after = lr[k + 1] & ~(eval ? 1u << JR_R0 : 1u << JR_R1);
+    uint64_t cafter = lc[k + 1];
+    const uint8_t *kr = &kin[(size_t)k * nk];
+    bool ptr = false;
+    char buf[256];
+    int bl = snprintf(buf, sizeof buf, " %d:%s", k, eval ? "eval" : "alloc1");
+    for (int r = 0; r < JR_BASE; r++)
+      if (after & (1u << r)) {
+        ptr |= (kr[r] & (JWK_PTR | JWK_FRESH | JWK_NONE)) != 0;
+        bl += snprintf(buf + bl, sizeof buf - (size_t)bl, ",%s=%x", jw_regname(r), kr[r]);
+      }
+    for (int s = 0; s < ncs && bl < 200; s++)
+      if (cafter & (1ull << s)) {
+        ptr |= (kr[JR_BASE + s] & (JWK_PTR | JWK_FRESH | JWK_NONE)) != 0;
+        bl += snprintf(buf + bl, sizeof buf - (size_t)bl, ",c%d=%x", s, kr[JR_BASE + s]);
+      }
+    jwd_gcsites++;
+    jwd_gclive += after || cafter;
+    if (ptr) {
+      jwd_gcptr++;
+      if (len + (size_t)bl + 1 < sizeof jwd_gcnote) {
+        memcpy(jwd_gcnote + len, buf, (size_t)bl + 1);
+        len += (size_t)bl;
+      }
+    }
+  }
+}
+
+static bool
+jwd_open(void)
+{
+  if (!jwd_index) {
+    jwd_dir = getenv("MHS_WASM_DUMP");
+    if (!jwd_dir)
+      return false;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/index.txt", jwd_dir);
+    jwd_index = fopen(path, "a");
+    if (!jwd_index)
+      return false;
+  }
+  return true;
+}
+
+static void
+jwd_dump(struct jc_block *blocks)
+{
+  jwd_counting = false;
+  if (!jwd_open())
+    return;
+  long id = jwd_seq++;
+  const char *why = jc_cg.wasm_why;
+  uint8_t *bytes = 0;
+  int nbytes = 0, ninsns = 0;
+  jmp_buf saved;
+  memcpy(saved, jc_failed, sizeof saved);
+  jwd_gcnote[0] = 0;
+  if (!why) {
+    if (MHS_SETJMP(jc_failed) == 0) {
+      jc_wasm = true;
+      jc_insns = 0;
+      jc_ninsns = jc_maxinsns = 0;
+      for (struct jc_block *b = blocks; b; b = b->next)
+        jc_expand(b);
+      ninsns = jc_ninsns;
+      nbytes = jw_assemble(jc_insns, jc_ninsns, jc_cg.next_lbl, &bytes);
+      if (nbytes < 0)
+        why = ja_why;
+      else
+        jwd_gc_live(jc_insns, jc_ninsns, jc_cg.next_lbl);
+    } else {
+      why = jc_why;
+    }
+    jc_wasm = false;
+  }
+  memcpy(jc_failed, saved, sizeof saved);
+  jc_why = 0;
+  jwd_counting = !why;
+  fprintf(jwd_index, "F %ld %ld %s %d %d %s\n", jwd_comp, id, why ? "no" : "ok", why ? 0 : nbytes, ninsns,
+          why ? why : "-");
+  if (jwd_gcnote[0])
+    fprintf(jwd_index, "G %ld %ld%s\n", jwd_comp, id, jwd_gcnote);
+  fflush(jwd_index);
+  char path[1024];
+  FILE *f;
+  if (!why) {
+    snprintf(path, sizeof path, "%s/%07ld.wasm", jwd_dir, id);
+    if ((f = fopen(path, "wb"))) {
+      fwrite(bytes, 1, (size_t)nbytes, f);
+      fclose(f);
+    }
+  }
+  snprintf(path, sizeof path, "%s/%07ld.txt", jwd_dir, id);
+  if (getenv("MHS_WASM_LIST") && ninsns > 0 && (f = fopen(path, "w"))) {
+    for (int k = 0; k < ninsns; k++) {
+      char buf[160];
+      ja_text(&jc_insns[k], buf, sizeof buf);
+      fprintf(f, "%5d %s\n", k, buf);
+    }
+    fclose(f);
+  }
+}
+
+/* Print the counts since the last call, per one of n runs of a benchmark. */
+void
+jwd_report(int n)
+{
+  static uint64_t last[JWC_NUM];
+  static const char *const names[JWC_NUM] = {
+    "entries", "evals", "alloc1-slow", "tail-jit", "forward", "top", "ret", "other",
+  };
+  if (n > 0) {
+    fprintf(stderr, "per run of %d:", n);
+    for (int k = 0; k < JWC_NUM; k++)
+      fprintf(stderr, " %s %.2f", names[k], (double)(jwd_counts[k] - last[k]) / n);
+    fprintf(stderr, " (compilations %ld)\n", jwd_comp);
+  }
+  memcpy(last, jwd_counts, sizeof last);
+}
+
+static void
+jwd_end(const char *why)
+{
+  if (!jwd_open())
+    return;
+  fprintf(jwd_index, "C %ld %s %s\n", jwd_comp, why ? "no" : "ok", why ? why : "-");
+  fprintf(jwd_index, "H %ld gc-calls %d with-live-values %d with-live-pointers %d\n", jwd_comp, jwd_gcsites,
+          jwd_gclive, jwd_gcptr);
+  fflush(jwd_index);
+}
+#endif
+
 /* Expand and assemble the blocks. */
 static int
 jc_assemble(struct jc_block *blocks, uint8_t **code)
 {
+#if JIT_WASM_DUMP
+  jwd_dump(blocks);
+#endif
   jc_insns = 0;
   jc_ninsns = jc_maxinsns = 0;
+  jwd_count(JWC_ENTRY);
   for (struct jc_block *b = blocks; b; b = b->next) {
     b->first = jc_ninsns;
     jc_expand(b);
@@ -5377,7 +5785,7 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
   int arity = jc_peel_lams(expr, &body);
   /* There is no self loop on WebAssembly: it needs a frame chain to repair an
    * unwind (jit_restore_self_loops), see the protocol of jit_wasm.c. */
-  bool self_loop = !WANT_JIT_WASM && self != JC_NOVAR && arity > 0 && jc_has_tail_self_call(self, arity, body);
+  bool self_loop = !WANT_JIT_WASM && !JIT_WASM_DUMP && self != JC_NOVAR && arity > 0 && jc_has_tail_self_call(self, arity, body);
   struct jc_env *env = base_env;
 
   memset(&jc_cg, 0, sizeof jc_cg);
@@ -5393,8 +5801,8 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
   /* Version 1 of the WebAssembly JIT compiles no function of arity 0: a thunk
    * that overwrites itself is a write to the graph that a restart from the
    * root would repeat. */
-  if (jc_wasm && arity == 0)
-    jc_fail("arity 0 (not in version 1 of the WebAssembly JIT)");
+  if (arity == 0)
+    jc_wasm_decline("arity 0 (not in version 1 of the WebAssembly JIT)");
 
   int *params = jc_params(expr, arity);
   int lret = jc_fresh_lbl();
@@ -7372,6 +7780,9 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, int min_work,
         break;
     }
     if (extracted) {
+#if JIT_WASM_DUMP
+      jwd_comp++;
+#endif
       if (MHS_SETJMP(jc_failed) == 0) {
         res = jc_compile();
         if (!is_NIL(res) && kind_counts) {
@@ -7383,6 +7794,9 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, int min_work,
           fprintf(stderr, "JIT: cannot compile: %s\n", jc_why);
         res = NIL_NODEPTR;
       }
+#if JIT_WASM_DUMP
+      jwd_end(is_NIL(res) ? (jc_why ? jc_why : "?") : 0);
+#endif
       jc_free_all();
     }
   }
