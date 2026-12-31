@@ -161,7 +161,8 @@ enum jc_iop {
   JI_BCOND,                     /* jump to the label imm if the condition a holds */
   JI_TBZW, JI_TBNZW,            /* jump to the label imm if bit imm2 of low 32 bits of a is 0/1 */
   JI_BR, JI_BLR, JI_RET,        /* jump to, call, the address in a; return */
-  JI_JMP_ABS, JI_CALL_ABS,      /* direct jump/call to absolute address imm64 (rel32 if in range) */
+  JI_JMP_ABS, JI_CALL_ABS,      /* direct jump/call to absolute address imm64 (rel32 if in range); */
+                                /*   imm is the runtime helper (JH_*), or -1 for compiled code */
   JI_MOV,                       /* a := b */
   JI_MOVW,                      /* a := the low 32 bits of b */
   JI_ADD, JI_SUB, JI_MUL, JI_SDIV, JI_UDIV, JI_SREM, JI_UREM, JI_AND, JI_OR, JI_XOR,
@@ -3847,6 +3848,7 @@ static void
 jc_x_call(int h)
 {
   struct jc_insn *i = jc_insn(JI_CALL_ABS);
+  i->imm = h;
   i->imm64 = (uint64_t)(uintptr_t)evala_jit_helpers[h];
   i->cmt = jc_hname[h];
 }
@@ -3871,6 +3873,7 @@ static void
 jc_x_jump(int h)
 {
   struct jc_insn *i = jc_insn(JI_JMP_ABS);
+  i->imm = h;
   i->imm64 = (uint64_t)(uintptr_t)evala_jit_helpers[h];
   i->cmt = jc_hname[h];
 }
@@ -4608,6 +4611,7 @@ jc_expand(struct jc_block *b)
     I_BCOND(JC_LE, b->l1);
     {
       struct jc_insn *ti = jc_insn(JI_JMP_ABS);
+      ti->imm = -1;
       ti->imm64 = (uint64_t)(uintptr_t)JIT((NODEPTR){ .node_bits = (tag_t)b->imm })->jd_code;
       ti->cmt = "jit_code";
     }
