@@ -114,6 +114,13 @@ testbrowserrts:
 	MHSDIR=.. $(CRMHS) BrowserRtsOther -oBrowserRtsOther.comb && MHS_COMB=BrowserRtsOther.comb node rts.js > BrowserRtsOther.out && diff BrowserRtsOther.ref BrowserRtsOther.out
 	rm -f rts.js JSVal.comb BrowserRtsOther.comb
 
+# The JIT for WebAssembly: the output with compiled code is that of the
+# interpreter (JitWasm.ref), and compiled code ran (+RTS -v counts its calls).
+testjitwasm:
+	MHSDIR=.. $(CRMHS) -temscripten_jit JitWasm -of.js && node f.js +RTS -v -RTS > JitWasm.tmp 2>&1 && \
+	  grep -v '^ ' JitWasm.tmp > JitWasm.out && diff JitWasm.ref JitWasm.out && \
+	  grep -E ' [1-9][0-9,]* calls of compiled code' JitWasm.tmp && rm -f JitWasm.tmp
+
 testjscallback:
 	MHSDIR=.. $(CRMHS) -temscripten JSCallback -of.js && node f.js > JSCallback.out 2>&1 && diff JSCallback.ref JSCallback.out
 
