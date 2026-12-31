@@ -1794,21 +1794,25 @@ jc_direct_ffi(struct jc_env *env, struct jc_exp *e, const struct ffi_entry **out
 static void
 jc_bs_kind_info(int kind, int *shift, int *mem_imm, int *val_ty)
 {
-  _Static_assert(sizeof(value_t) == 8 && sizeof(void *) == 8 && sizeof(HsFunPtr) == 8,
-                 "JIT BS.read/BS.write assumes 64-bit words and pointers");
+  _Static_assert(sizeof(void *) == sizeof(value_t) && sizeof(HsFunPtr) == sizeof(value_t) &&
+                 (sizeof(value_t) == 4 || sizeof(value_t) == 8),
+                 "JIT BS.read/BS.write assumes 4- or 8-byte words and pointers of the same size");
+  /* A word or a pointer; an Int smaller than a register is sign extended. */
+  int wshift = sizeof(value_t) == 8 ? 3 : 2;
+  int wsize = (int)sizeof(value_t);
   switch (kind) {
   case BSK_WORD8:  *shift = 0; *mem_imm =  1; *val_ty = JT_INT;    break;
   case BSK_WORD16: *shift = 1; *mem_imm =  2; *val_ty = JT_INT;    break;
-  case BSK_WORD32: *shift = 2; *mem_imm =  4; *val_ty = JT_INT;    break;
+  case BSK_WORD32: *shift = 2; *mem_imm = wsize == 4 ? -4 : 4; *val_ty = JT_INT; break;
   case BSK_INT8:   *shift = 0; *mem_imm = -1; *val_ty = JT_INT;    break;
   case BSK_INT16:  *shift = 1; *mem_imm = -2; *val_ty = JT_INT;    break;
   case BSK_INT32:  *shift = 2; *mem_imm = -4; *val_ty = JT_INT;    break;
-  case BSK_WORD:   *shift = 3; *mem_imm =  8; *val_ty = JT_INT;    break;
+  case BSK_WORD:   *shift = wshift; *mem_imm = wsize == 8 ? 8 : -wsize; *val_ty = JT_INT; break;
   case BSK_INT64:  *shift = 3; *mem_imm =  8; *val_ty = JT_INT64;  break;
   case BSK_FLT32:  *shift = 2; *mem_imm =  4; *val_ty = JT_FLT;    break;
   case BSK_DBL:    *shift = 3; *mem_imm =  8; *val_ty = JT_DBL;    break;
-  case BSK_PTR:    *shift = 3; *mem_imm =  8; *val_ty = JT_PTR;    break;
-  case BSK_FUNPTR: *shift = 3; *mem_imm =  8; *val_ty = JT_FUNPTR; break;
+  case BSK_PTR:    *shift = wshift; *mem_imm = wsize; *val_ty = JT_PTR;    break;
+  case BSK_FUNPTR: *shift = wshift; *mem_imm = wsize; *val_ty = JT_FUNPTR; break;
   default:         *shift = 3; *mem_imm =  8; *val_ty = JT_INT;    break;
   }
 }
@@ -3857,6 +3861,7 @@ jc_li(int r, uint64_t v, const char *cmt)
 #define I_CPUSH(rt)          jc_i(JI_CPUSH, (rt), 0, 0, 0)
 #define I_CPOP(rt)           jc_i(JI_CPOP, (rt), 0, 0, 0)
 #define WORD                 ((int)sizeof(NODEPTR))     /* a stack entry */
+#define WORD_SHIFT           (WORD == 8 ? 3 : 2)         /* log2(WORD) */
 #define CELL                 ((int)NODE_SIZE)
 #define ARG_OFF              ((int)offsetof(struct node, uarg))
 
@@ -4749,7 +4754,6 @@ jc_expand(struct jc_block *b)
     break;
   }
   case JB_ARR_READ: {
-    _Static_assert(sizeof(NODEPTR) == 8, "JB_ARR_READ assumes 8-byte NODEPTR");
     if (b->reg == JR_R0)
       I_CPOP(JR_T0);
     else
@@ -4759,14 +4763,13 @@ jc_expand(struct jc_block *b)
     I_CMP(JR_T0, JR_T1);
     I_BCOND(JC_HS, b->l1);
 #endif
-    jc_i(JI_SHLI, JR_T0, JR_T0, 0, 3);
+    jc_i(JI_SHLI, JR_T0, JR_T0, 0, WORD_SHIFT);
     I_OP3(JI_ADD, JR_T0, JR_T0, JR_R0);
     I_LOAD(JR_R0, JR_T0, (int)offsetof(struct ioarray, array));
     I_PUSH(JR_R0);
     break;
   }
   case JB_ARR_WRITE: {
-    _Static_assert(sizeof(NODEPTR) == 8, "JB_ARR_WRITE assumes 8-byte NODEPTR");
     if (b->reg == JR_R0)
       I_CPOP(JR_T0);
     else
@@ -4777,7 +4780,7 @@ jc_expand(struct jc_block *b)
     I_CMP(JR_T0, JR_T1);
     I_BCOND(JC_HS, b->l1);
 #endif
-    jc_i(JI_SHLI, JR_T0, JR_T0, 0, 3);
+    jc_i(JI_SHLI, JR_T0, JR_T0, 0, WORD_SHIFT);
     I_OP3(JI_ADD, JR_T0, JR_T0, JR_R0);
     I_STORE(JR_T2, JR_T0, (int)offsetof(struct ioarray, array));
     break;
@@ -4826,7 +4829,6 @@ jc_expand(struct jc_block *b)
     break;
   }
   case JB_PIO_ARR_READ: {
-    _Static_assert(sizeof(NODEPTR) == 8, "JB_PIO_ARR_READ assumes 8-byte NODEPTR");
     if (b->reg == JR_R0)
       I_CPOP(JR_T0);
     else
@@ -4837,7 +4839,7 @@ jc_expand(struct jc_block *b)
     I_CMP(JR_T0, JR_T1);
     I_BCOND(JC_HS, b->l1);
 #endif
-    jc_i(JI_SHLI, JR_T0, JR_T0, 0, 3);
+    jc_i(JI_SHLI, JR_T0, JR_T0, 0, WORD_SHIFT);
     I_OP3(JI_ADD, JR_T0, JR_T0, JR_R0);
     I_LOAD(JR_R0, JR_T0, (int)offsetof(struct ioarray, array));
     break;
@@ -7182,5 +7184,6 @@ jit_compile(struct engine *eng, NODEPTR f, int debug)
 #undef I_CPUSH
 #undef I_CPOP
 #undef WORD
+#undef WORD_SHIFT
 #undef CELL
 #undef ARG_OFF
