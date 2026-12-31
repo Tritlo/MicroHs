@@ -92,6 +92,15 @@ ccflags = "-Oz -sSUPPORT_LONGJMP=wasm -sENVIRONMENT=web -sEXPORTED_RUNTIME_METHO
 cclibs = "-lm"
 conf = "unix"
 
+-- As browser, with the JIT for WebAssembly, as emscripten_jit.  A page reads
+-- the counters of the JIT with Module._mhs_jit_counter(k), see eval.c.
+[browser_jit]
+cc = "emcc"
+js = "--pre-js"
+ccflags = "-Oz -DWANT_JIT_WASM=1 -sALLOW_TABLE_GROWTH -sSUPPORT_LONGJMP=wasm -sENVIRONMENT=web -sEXPORTED_RUNTIME_METHODS=stringToNewUTF8,UTF8ToString,lengthBytesUTF8,stringToUTF8,HEAPU8,HEAP32,HEAPF64,addFunction,removeFunction,wasmMemory,wasmTable -sALLOW_MEMORY_GROWTH -sTOTAL_STACK=5MB -sSINGLE_FILE -DUSE_SYSTEM_RAW -sEXIT_RUNTIME -Wno-address-of-packed-member -DHEAP_CELLS=4000000"
+cclibs = "-lm"
+conf = "unix"
+
 -- As browser, but the program is fetched at run time (app.comb by
 -- default) instead of compiled in; see src/runtime/web/rts-web.js.  The
 -- runtime is built once, then programs only need: mhs -o app.comb Main
