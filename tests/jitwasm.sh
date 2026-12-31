@@ -2,8 +2,8 @@
 # The tests of the JIT for WebAssembly, under node:
 #   sh jitwasm.sh 'MHS' TEST[:RTSFLAGS] ...
 # Each TEST is built twice: with emscripten (the interpreter) and with
-# emscripten_jit.  The outputs must be the same, and +RTS -v of the JIT build
-# must count calls of compiled code.  RTSFLAGS ('+' between two flags) are given to
+# emscripten_jit.  Both must exit with 0, the outputs must be the same, and
+# +RTS -v of the JIT build must count calls of compiled code.  RTSFLAGS ('+' between two flags) are given to
 # the JIT build only, e.g. JitWasmAuto:-j10,2.  With JITGC=1 the JIT build also
 # runs with +RTS -jgc (a collection at each helper call of compiled code).
 mhs=$1
@@ -16,10 +16,14 @@ for spec in "$@"; do
   $mhs -temscripten $t -o$t-int.js > /dev/null && \
   $mhs -temscripten_jit $t -o$t-jit.js > /dev/null || { echo "$t: does not build"; fail=1; continue; }
   node $t-int.js > $t.jwint 2>&1
+  rcint=$?
   node $t-jit.js +RTS -v $fl -RTS > $t.jwjit 2>&1
+  rcjit=$?
   grep -v '^ ' $t.jwjit > $t.jwout
   calls=$(grep 'calls of compiled code' $t.jwjit | sed -e 's/^ *//' -e 's/ calls.*//' -e 's/,//g')
-  if ! diff $t.jwint $t.jwout > $t.jwdiff; then
+  if [ $rcint -ne 0 ] || [ $rcjit -ne 0 ]; then
+    echo "$t: exit status $rcint without the JIT, $rcjit with it"; fail=1
+  elif ! diff $t.jwint $t.jwout > $t.jwdiff; then
     echo "$t: the output differs from the interpreter's, see $t.jwdiff"; fail=1
   elif [ -z "$calls" ] || [ "$calls" -eq 0 ]; then
     echo "$t: no compiled code ran"; fail=1
