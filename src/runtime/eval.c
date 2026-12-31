@@ -2628,17 +2628,6 @@ new_jit_raw_try(struct engine *eng, const void *code, size_t bytes, uint32_t ari
   eng->jit_code_bytes += bytes;
   return jd;
 }
-
-static struct jit_desc *
-new_jit_raw(struct engine *eng, const void *code, size_t bytes, uint32_t arity,
-            size_t nrefs, const NODEPTR *refs, NODEPTR orig)
-{
-  const char *err = "Out of memory";
-  struct jit_desc *jd = new_jit_raw_try(eng, code, bytes, arity, nrefs, refs, orig, false, &err);
-  if (!jd)
-    ERR(err);
-  return jd;
-}
 #endif
 
 /*****************************************************************************/
