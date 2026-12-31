@@ -1226,7 +1226,16 @@ ja_list_pool(FILE *f)
 
 /* JH_JIT_EVALA: evaluate n.  As L_evala does, return the head of the spine of
  * the value, with the spine pushed: a constructor with fields, or a partial
- * application, is its head, and its applications are on the stack. */
+ * application, is its head, and its applications are on the stack.
+ *
+ * The fast path does not enter evali when the head of the spine is compiled
+ * code: it pushes the spine and calls the code directly, again while the
+ * result is such an application, as the D_JIT case of evali does.  So it
+ * repeats the rules of that case: the scope (a callback), the depth guard,
+ * the arity, the count of a reduction, and the counters.  A node that is
+ * already a value, a constructor without fields, or a function returns at
+ * once.  Everything else goes to evali, with the root of the spine, which is
+ * the bottom entry of this frame. */
 static tag_t
 jit_wasm_eval(struct engine *eng, tag_t t)
 {
@@ -1238,6 +1247,53 @@ jit_wasm_eval(struct engine *eng, tag_t t)
     gc(eng);
     n = TOP(0);                 /* the collection can have redirected it */
     POP(1);
+  }
+  NODEPTR *base = eng->stack_ptr;   /* the frame of this evaluation */
+  for (;;) {
+    /* Push the spine of n; n is then its head. */
+    for (;;) {
+      if (is_VIRT(n))
+        break;
+      NODEPTR f = FUN(n);
+      if (is_AP(f)) {
+        PUSH(n);
+        n = f;
+      } else if (f.node_bits == MK_DATA_TAG(D_IND)) {
+        n = ARG(n);
+      } else {
+        break;
+      }
+    }
+    bool spine = eng->stack_ptr != base;
+    if (is_VIRT(n)) {
+      if (!spine && get_VIRT_TAG(n) == V_CONSTR)
+        return n.node_bits;     /* a constructor without fields */
+      break;
+    }
+    NODEPTR f = FUN(n);
+    if (f.node_bits > MK_DATA_TAG(D_JIT) ||
+        (f.node_bits >= MK_DATA_TAG(D_INT) && f.node_bits <= MK_DATA_TAG(D_WEAK))) {
+      if (spine)
+        break;
+      return n.node_bits;       /* a compact constructor, or a value */
+    }
+    if (f.node_bits != MK_DATA_TAG(D_JIT))
+      break;
+    struct jit_desc *jd = JIT(n);
+    if (STACK_ABOVE(base) < (stackptr_t)jd->jd_arity)
+      return n.node_bits;       /* a partial application, with its spine */
+    if (!eng->in_js_callback || eng->jit_depth >= JIT_WASM_MAX_DEPTH || eng->glob_slice <= 1)
+      break;                    /* evali: the original graph, or the end of the slice */
+    eng->glob_slice--;          /* top counts a reduction for each entry */
+    eng->num_jit_calls++;
+    eng->jit_depth++;
+    n.node_bits = ((tag_t (*)(struct engine *, tag_t, NODEPTR *))jd->jd_code)(eng, n.node_bits, base);
+    eng->jit_depth--;
+  }
+  /* The slow path: evali, from the root of what is pushed. */
+  if (eng->stack_ptr != base) {
+    n = base[-1];
+    eng->stack_ptr = base;
   }
   n = evali(eng, n);
   for (;;) {
