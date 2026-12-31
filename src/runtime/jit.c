@@ -4759,6 +4759,9 @@ jc_expand(struct jc_block *b)
       struct jc_insn *ci = jc_insn(JI_CCALL_CALL);
       ci->imm64 = (uint64_t)(uintptr_t)fe->ffi_cfunc;
       ci->cmt = fe->ffi_name;
+#if WANT_JIT_WASM
+      ci->imm = (int)(intptr_t)fe;   /* the WebAssembly back end needs the C types (ffi_sig) */
+#endif
     }
     jc_i(JI_EV_LOAD, 0, 0, 0, 0);
     if (sig[0] == 'd' || sig[0] == 'f' || sig[0] == 'i' || sig[0] == 'u') {
@@ -4771,6 +4774,11 @@ jc_expand(struct jc_block *b)
     jc_li(JR_R0, combPERFORMIO.node_bits, "IO.performIO");
     int r_insn = jc_ninsns;
     jc_x_jit_evala(r_insn, b->a, b->b, 0);
+#if WANT_JIT_WASM
+    /* The evaluation does not come back (rnf_abort), but the code after it is
+     * the next stub, at another depth of the C stack: end the stub here. */
+    jc_x_jump(JH_TOP);
+#endif
     break;
   }
   case JB_ARR_READ: {
@@ -5224,6 +5232,7 @@ jc_inventory(FILE *f, struct jc_block *blocks, const struct jc_insn *is, int n, 
     if (x->op == JI_CPUSH) d++;
     else if (x->op == JI_CPOP) d--;
     else if (x->op == JI_CPOP2 && !(x->a == JR_BASE && x->b == JR_LR && d == 0)) d -= 2;
+    else if (x->op == JI_CCALL_ARG && x->b == 1) d--;   /* an argument from the C stack */
     int succ[2] = { FALLS(x) && i + 1 < n ? i + 1 : -1, TARGET(x) };
     for (int k = 0; k < 2; k++) {
       int t = succ[k];
@@ -5233,6 +5242,9 @@ jc_inventory(FILE *f, struct jc_block *blocks, const struct jc_insn *is, int n, 
         dep[t] = d;
         work[nwork++] = t;
       } else if (dep[t] != d) {
+        if (depth_ok)
+          fprintf(f, "JITDEPTH %s in %s to %s in %s: %d and %d\n", jc_iopname[x->op], jc_bname[blk[i]],
+                  jc_iopname[is[t].op], jc_bname[blk[t]], d, dep[t]);
         depth_ok = false;
       }
     }
@@ -5279,6 +5291,12 @@ jc_inventory(FILE *f, struct jc_block *blocks, const struct jc_insn *is, int n, 
       fprintf(f, "\n");
     }
   }
+  /* The fast paths of an allocation whose slow path keeps R0 (jc_x_alloc1):
+   * R0 is live where the slow path comes back, at l2. */
+  for (struct jc_block *b = blocks; b; b = b->next)
+    if ((b->op == JB_MKAP || b->op == JB_MKCOMPACT2 || b->op == JB_BOX) && b->l2 >= 0 && b->l2 <= nlabels &&
+        lbl[b->l2] >= 0 && (live[lbl[b->l2]] & 1u))
+      fprintf(f, "JITR0 %s%s%s\n", jc_bname[b->op], b->op == JB_BOX ? " " : "", b->op == JB_BOX ? jc_tyname[b->ty] : "");
 #undef TARGET
 #undef FALLS
   fprintf(f, "JITINV arity=%d nbytes=%d n=%d depth=%s ops=", arity, nbytes, n, depth_ok ? "same" : "DIFFERS");

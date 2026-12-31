@@ -2561,6 +2561,10 @@ EM_JS(int, jit_wasm_load, (const uint8_t *bytes, int len, const int *helpers, in
     for (var i = 0; i < nhelpers; i++)
       env["h" + i] = Module.wasmTable.get(HEAP32[(helpers >> 2) + i]);
     var mod = new WebAssembly.Module(HEAPU8.subarray(bytes, bytes + len));
+    /* A C function that compiled code calls directly: t<index in the table>. */
+    WebAssembly.Module.imports(mod).forEach(function(im) {
+      if (im.name[0] === "t") env[im.name] = Module.wasmTable.get(+im.name.substring(1));
+    });
     var inst = new WebAssembly.Instance(mod, { env: env });
     r = Module.addFunction(inst.exports.f);
   } catch (e) {
