@@ -1232,6 +1232,13 @@ jit_wasm_eval(struct engine *eng, tag_t t)
 {
   NODEPTR n;
   n.node_bits = t;
+  eng->num_jit_evals++;
+  if (jit_gc_stress) {
+    PUSH(n);                    /* the operand can be a new thunk that only R0 has */
+    gc(eng);
+    n = TOP(0);                 /* the collection can have redirected it */
+    POP(1);
+  }
   n = evali(eng, n);
   for (;;) {
     if (is_VIRT(n))
@@ -1255,12 +1262,16 @@ static tag_t
 jit_wasm_alloc1(struct engine *eng, tag_t r0)
 {
   (void)r0;
-  if (eng->num_free <= 1 || (!eng->gc_depth && eng->num_free < eng->gc_free_floor)) {
+  eng->num_jit_allocs++;
+  if (jit_gc_stress || eng->num_free <= 1 || (!eng->gc_depth && eng->num_free < eng->gc_free_floor)) {
     eng->bump_ptr = eng->bump_end = 0;
     gc_for(eng, 1);
   }
   bump_refill_body(eng);
-  return (tag_t)(uintptr_t)eng->bump_ptr++;
+  tag_t r = (tag_t)(uintptr_t)eng->bump_ptr++;
+  if (jit_gc_stress)
+    eng->bump_end = eng->bump_ptr;   /* the next allocation of compiled code also takes the slow path */
+  return r;
 }
 
 /* JH_STACKERR (0), JH_DIV0 (1), JH_OVF (2): raise the exception. */

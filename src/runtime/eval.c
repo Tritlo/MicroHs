@@ -83,6 +83,10 @@ extern char L_jit_resume[];
 #if WANT_JIT_WASM
 /* The most nested calls of compiled code; a deeper D_JIT runs its original graph. */
 #define JIT_WASM_MAX_DEPTH 1000
+/* +RTS -jgc: a collection at each allocation slow path and each nested
+ * evaluation of compiled code, to test that compiled code keeps no node
+ * pointer only in a local across a call that can collect. */
+static int jit_gc_stress;
 /* There are no assembly helpers: the back end names a helper by its number. */
 static void * const evala_jit_helpers[13];
 static char L_jit_resume[1];
@@ -1967,6 +1971,8 @@ struct engine {
   int             jit_depth;        /* the nesting of calls of compiled code, see Note [The WebAssembly JIT] */
   counter_t       num_jit_calls;    /* the calls of compiled code */
   counter_t       num_jit_orig;     /* the D_JIT nodes that ran their original graph */
+  counter_t       num_jit_evals;    /* nested evaluations from compiled code (jit_wasm_eval) */
+  counter_t       num_jit_allocs;   /* allocation slow paths of compiled code (jit_wasm_alloc1) */
 #endif
   int             js_in_event_loop; /* set while mhs_js_run_threads() runs the threads */
 #endif
@@ -2579,6 +2585,28 @@ static void
 jit_code_finish_write(struct engine *eng)
 {
   (void)eng;
+}
+
+/* The counters of the JIT, for a page that measures it (Module._mhs_jit_counter):
+ * 0 calls of compiled code, 1 D_JIT nodes that ran their original graph,
+ * 2 modules loaded, 3 nested evaluations, 4 allocation slow paths of compiled
+ * code, 5 milliseconds to load the modules.  A double, so that a count is exact
+ * beyond 2^31. */
+EMSCRIPTEN_KEEPALIVE double
+mhs_jit_counter(int k)
+{
+  struct engine *eng = glob_engine;
+  if (!eng)
+    return 0;
+  switch (k) {
+  case 0: return (double)eng->num_jit_calls;
+  case 1: return (double)eng->num_jit_orig;
+  case 2: return (double)jit_wasm_modules;
+  case 3: return (double)eng->num_jit_evals;
+  case 4: return (double)eng->num_jit_allocs;
+  case 5: return jit_wasm_load_ms;
+  default: return -1;
+  }
 }
 
 static void
@@ -16064,6 +16092,10 @@ decode_args(int argc, char **argv, struct engine_params *params, struct main_fla
           }
         }
 #endif  /* WANT_JIT */
+#if WANT_JIT_WASM
+        else if (strcmp(p, "-jgc") == 0)
+          jit_gc_stress = 1;
+#endif
 #if WANT_SAMPLE
         else if (strcmp(p, "-nj") == 0) {
           jit_auto = 0;
@@ -16188,6 +16220,8 @@ print_stats(struct engine *eng, size_t file_size, heapoffs_t start_size, counter
 #if WANT_JIT_WASM
   PRINT("%"PCOMMA"15"PRIcounter" calls of compiled code (%"PCOMMA""PRIcounter" original graphs, %"PCOMMA""PRIcounter" modules loaded in %.3f ms)\n",
         eng->num_jit_calls, eng->num_jit_orig, jit_wasm_modules, jit_wasm_load_ms);
+  PRINT("%"PCOMMA"15"PRIcounter" nested evaluations of compiled code (%"PCOMMA""PRIcounter" allocation slow paths%s)\n",
+        eng->num_jit_evals, eng->num_jit_allocs, jit_gc_stress ? ", each with a collection" : "");
 #endif
   PRINT("%15.2fs jit compiler expired time = %3.1f%%\n",
         (double)eng->jit_micros / 1e6,
