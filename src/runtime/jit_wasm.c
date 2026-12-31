@@ -321,6 +321,7 @@ static struct {
   int maxdepth;                 /* the most entries on the C stack */
   int l_pc, l_fd, l_fs;         /* the locals after the C stack: the block to go to, F (f64 x 4), F (f32 x 2) */
   int cmpk;                     /* what the last compare compared: 0 nothing, 1 integers, 2 floating point */
+  uint32_t used, written;       /* the registers that the function uses, and those that it writes */
   int ncarg;                    /* the most arguments of a C call: locals after the C stack */
   char argty[JW_MAX_ARGS];      /* the C types of the arguments of the next C call (ffi_sig) */
   int ncfun;                    /* the imported C functions: their index in the table, their ffi_sig */
@@ -418,24 +419,63 @@ ja_store32(int r, int off)
   MEMARG(off);
 }
 
-/* Read the registers of the evaluator from eng, after a call of a helper. */
+/* Read the registers of the evaluator that the function uses from eng, at
+ * entry and after a call of a helper. */
 static void
 ja_load_state(void)
 {
-  ja_load32(JR_STK, (int)offsetof(struct engine, stack_ptr), false);
-  ja_load32(JR_BUMP, (int)offsetof(struct engine, bump_ptr), false);
-  ja_load32(JR_BEND, (int)offsetof(struct engine, bump_end), false);
-  ja_load32(JR_SLICE, (int)offsetof(struct engine, glob_slice), true);
+  if (jw.used & (1u << JR_STK))
+    ja_load32(JR_STK, (int)offsetof(struct engine, stack_ptr), false);
+  if (jw.used & (1u << JR_BUMP))
+    ja_load32(JR_BUMP, (int)offsetof(struct engine, bump_ptr), false);
+  if (jw.used & (1u << JR_BEND))
+    ja_load32(JR_BEND, (int)offsetof(struct engine, bump_end), false);
+  if (jw.used & (1u << JR_SLICE))
+    ja_load32(JR_SLICE, (int)offsetof(struct engine, glob_slice), true);
 }
 
-/* Write them to eng, before a call of a helper and before a return. */
+/* Write those that the function changes to eng, before a call of a helper
+ * and before a return.  eng has the others already. */
 static void
 ja_save_state(void)
 {
-  ja_store32(JR_STK, (int)offsetof(struct engine, stack_ptr));
-  ja_store32(JR_BUMP, (int)offsetof(struct engine, bump_ptr));
-  ja_store32(JR_BEND, (int)offsetof(struct engine, bump_end));
-  ja_store32(JR_SLICE, (int)offsetof(struct engine, glob_slice));
+  if (jw.written & (1u << JR_STK))
+    ja_store32(JR_STK, (int)offsetof(struct engine, stack_ptr));
+  if (jw.written & (1u << JR_BUMP))
+    ja_store32(JR_BUMP, (int)offsetof(struct engine, bump_ptr));
+  if (jw.written & (1u << JR_BEND))
+    ja_store32(JR_BEND, (int)offsetof(struct engine, bump_end));
+  if (jw.written & (1u << JR_SLICE))
+    ja_store32(JR_SLICE, (int)offsetof(struct engine, glob_slice));
+}
+
+/* The registers that instruction x writes, and those that it names. */
+static uint32_t
+ja_writes(const struct jc_insn *x)
+{
+  switch (x->op) {
+  case JI_PUSH: case JI_POP: case JI_ADDSTKW:
+    return (1u << JR_STK) | (x->op == JI_POP ? 1u << x->a : 0);
+  case JI_POP2:
+    return (1u << JR_STK) | (1u << x->a) | (1u << x->b);
+  case JI_LI: case JI_MOV: case JI_MOVW: case JI_ADD: case JI_SUB: case JI_MUL: case JI_SDIV: case JI_UDIV:
+  case JI_SREM: case JI_UREM: case JI_AND: case JI_OR: case JI_XOR: case JI_SHL: case JI_SHR: case JI_SAR:
+  case JI_MSUB: case JI_NEG: case JI_NOT: case JI_CLZ: case JI_CTZ: case JI_POPCNT: case JI_ADDI: case JI_SUBI:
+  case JI_SHLI: case JI_SHRI: case JI_SARI: case JI_SUBSIW: case JI_LOAD: case JI_LOADU: case JI_LOADM:
+  case JI_CPOP: case JI_UBFXW: case JI_ANDIW_BITS: case JI_ORI1: case JI_BIC1: case JI_SHRIW:
+  case JI_FMOVFROM: case JI_FCVTZS:
+    return 1u << x->a;
+  default:
+    return 0;
+  }
+}
+
+static uint32_t
+ja_names(const struct jc_insn *x)
+{
+  if (x->op == JI_LABEL || x->op == JI_LI || x->op == JI_B || x->op == JI_BCOND)
+    return x->op == JI_LI ? 1u << x->a : 0;
+  return (1u << x->a) | (1u << x->b) | (1u << x->c) | (1u << x->d) | ja_writes(x);
 }
 
 /* Return to the evaluator, which continues at top with R0. */
@@ -1100,6 +1140,10 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
   }
 
   ja_blocks(is, n, nlabels);
+  for (int i = 0; i < n; i++) {
+    jw.used |= ja_names(&is[i]);
+    jw.written |= ja_writes(&is[i]);
+  }
   jw.l_pc = JL_CSTK + jw.maxdepth + jw.ncarg;   /* the C stack, then the arguments of a C call */
   jw.l_fd = jw.l_pc + 1;
   jw.l_fs = jw.l_fd + 4;
@@ -1120,7 +1164,8 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
   GET(JL_BASE);
   C(W_I64_EXTEND_I32_U);
   SETR(JR_BASE);
-  ja_load32(JR_LIMIT, (int)offsetof(struct engine, stack_limit), false);
+  if (jw.used & (1u << JR_LIMIT))
+    ja_load32(JR_LIMIT, (int)offsetof(struct engine, stack_limit), false);
   ja_load_state();
   I64(MK_DATA_TAG(D_INT));
   SETR(JR_DINT);
