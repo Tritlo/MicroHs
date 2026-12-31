@@ -1474,6 +1474,7 @@ static const char *const jc_hname[] = {
   /* Let. */ \
   B(LET1)                       /* bind var, to what is pushed next */ \
   B(LET1_STRICT)                /* ditto, to a value of type ty */ \
+  B(TEST_VALUE)                 /* jump to l1 unless the node of var (slot a; its ARG if b) is a value of type ty */ \
   /* Returning. */ \
   B(POP_PAIR)                   /* pop T1 and T0, an argument and a function */ \
   B(OVERWRITE_REDEX)            /* pop a entries; the redex, which is then on top, := the application of T0 to T1; */ \
@@ -2113,6 +2114,70 @@ jc_boxed_safe_arith(struct jc_env *env, struct jc_exp *e)
     return p.cls == JP_ARITH1 && p.code != JU_TO_INT && jc_strict_safe(env, a);
   }
   return false;
+}
+
+/* True if the code for e computes its value, a value node, and does not
+ * build its graph (see jc_fast_app). */
+static bool
+jc_computed(struct jc_env *env, struct jc_exp *e)
+{
+  int ty;
+  e = jc_unwrap_boxed_id(env, e);
+  return jc_boxed_safe_arith(env, e) && jc_unboxed_ty(env, e, &ty);
+}
+
+/* Note [Speculative values]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~
+A lazy let of total arithmetic or a comparison, such as let x = a + b * c,
+builds the graph of its right-hand side when an operand is a variable that
+is not known to be evaluated.  The code forces that graph soon after in many
+programs, through a nested evaluation.  So the code tests each such variable
+at run time (JB_TEST_VALUE): if every one is already a value node, it computes
+the value and boxes it (for a comparison, it gives False or True); else it
+builds the graph, as before.  Nothing is evaluated that the program does not
+evaluate, and nothing can fail: the operations are those of jc_strict_safe. */
+
+/* True if e is a literal, a variable, or the safe arithmetic of
+ * jc_strict_safe on such. */
+static bool
+jc_spec_operand(struct jc_env *env, struct jc_exp *e)
+{
+  enum node_tag op;
+  struct jc_exp *a, *b;
+  struct jc_prim p;
+  if (e->kind == JE_LIT)
+    return true;
+  if (e->kind == JE_VAR) {
+    struct jc_env *v = jc_lookup(env, e->var);
+    return v && (v->kind == JN_PARAM || v->kind == JN_SLOT || v->kind == JN_DIRECT);
+  }
+  if (jc_prim2(e, &op, &a, &b)) {
+    p = jc_prim(op);
+    if (p.cls == JP_ARITH2 || (p.cls == JP_DIV && jc_safe_div_rhs(p, b)))
+      return jc_spec_operand(env, a) && jc_spec_operand(env, b);
+  }
+  if (jc_prim1(e, &op, &a)) {
+    p = jc_prim(op);
+    if (p.cls == JP_ARITH1 && p.code != JU_TO_INT)
+      return jc_spec_operand(env, a);
+  }
+  return false;
+}
+
+/* True if the right-hand side e of a lazy let can be speculated, see
+ * Note [Speculative values]. */
+static bool
+jc_spec_let(struct jc_env *env, struct jc_exp *e)
+{
+  enum node_tag op;
+  struct jc_exp *a, *b;
+  int ty;
+  e = jc_unwrap_boxed_id(env, e);
+  if (jc_computed(env, e))
+    return false;
+  if (jc_prim2(e, &op, &a, &b) && jc_prim(op).cls == JP_CMP)
+    return jc_spec_operand(env, a) && jc_spec_operand(env, b);
+  return e->kind == JE_APP && jc_spec_operand(env, e) && jc_unboxed_ty(env, e, &ty);
 }
 
 /* Conservative bottom-up strictness check: true if evaluating the expression
@@ -3289,6 +3354,119 @@ jc_emit_cmp(int arity, int depth, struct jc_env *env, enum node_tag op, struct j
   return env;
 }
 
+/* Test the variables of e, of type ty, that are not known to be evaluated: a
+ * jump to lslow unless each is a value.  Gives env with them evaluated. */
+static struct jc_env *
+jc_spec_tests(int depth, struct jc_env *env, struct jc_exp *e, int ty, int lslow)
+{
+  enum node_tag op;
+  struct jc_exp *a, *b;
+  struct jc_prim p;
+  if (e->kind == JE_VAR) {
+    struct jc_env *v = jc_lookup(env, e->var);
+    if (!v->ev) {
+      struct jc_block *k = jc_emit(JB_TEST_VALUE);
+      k->a = v->kind == JN_PARAM ? depth + v->ix : depth - 1 - v->ix;
+      k->b = v->kind != JN_DIRECT;
+      k->ty = (uint8_t)ty;
+      k->var = e->var;
+      k->l1 = lslow;
+      env = jc_mark_evaluated(e->var, env);
+    }
+  } else if (jc_prim2(e, &op, &a, &b)) {
+    p = jc_prim(op);
+    env = jc_spec_tests(depth, env, a, jc_prim_arg_ty(op, p, 0), lslow);
+    env = jc_spec_tests(depth, env, b, jc_prim_arg_ty(op, p, 1), lslow);
+  } else if (jc_prim1(e, &op, &a)) {
+    p = jc_prim(op);
+    env = jc_spec_tests(depth, env, a, jc_prim_arg_ty(op, p, 0), lslow);
+  }
+  return env;
+}
+
+/* R0 := the node of e, of which jc_spec_let is true: its value when its
+ * variables are values now, else its graph.  See Note [Speculative values]. */
+static void
+jc_spec_to_r0(int arity, int depth, struct jc_env *env, struct jc_exp *e)
+{
+  enum node_tag op;
+  struct jc_exp *a, *b;
+  struct jc_prim p;
+  e = jc_unwrap_boxed_id(env, e);
+  int lslow = jc_fresh_lbl();
+  int ljoin = jc_fresh_lbl();
+  struct jc_env *fenv = jc_spec_tests(depth, env, e, 0, lslow);
+  if (jc_prim2(e, &op, &a, &b) && (p = jc_prim(op)).cls == JP_CMP) {
+    bool swapped;
+    int ltrue = jc_fresh_lbl();
+    (void)jc_emit_cmp(arity, depth, fenv, op, p, a, b, &swapped);
+    struct jc_block *k = jc_emit(JB_BRANCH);
+    k->cond = swapped ? jc_flip_cond(p.code) : p.code;
+    k->l1 = ltrue;
+    jc_emit_r(JB_LOAD_CON, JR_R0)->imm = combFalse.node_bits;
+    jc_emit_l(JB_JUMP, ljoin);
+    jc_emit_l(JB_LABEL, ltrue);
+    jc_emit_r(JB_LOAD_CON, JR_R0)->imm = combTrue.node_bits;
+  } else {
+    jc_to_r0(arity, depth, fenv, e);
+  }
+  jc_emit_l(JB_JUMP, ljoin);
+  JC_STUB({
+      jc_emit_l(JB_LABEL, lslow);
+      jc_to_r0(arity, depth, env, e);
+      jc_emit_l(JB_JUMP, ljoin);
+    });
+  jc_emit_l(JB_LABEL, ljoin);
+}
+
+/* The application e of a function or a constructor, with each argument that
+ * jc_spec_let accepts replaced by a new variable; *lets gets the lets of the
+ * new variables around body.  The arguments are built as graphs, so a let
+ * changes nothing but lets the code speculate the value.  A call of the
+ * function of a self loop and of a join point are left alone. */
+static struct jc_exp *
+jc_float_args(struct jc_loop *loop, struct jc_env *env, struct jc_exp *e, struct jc_exp **lets, bool *changed)
+{
+  int n;
+  struct jc_exp *h = jc_head(e, &n);
+  if (n == 0 || (h->kind != JE_VAR && h->kind != JE_CON))
+    return e;
+  if (h->kind == JE_VAR) {
+    struct jc_env *v = jc_lookup(env, h->var);
+    if ((loop && h->var == loop->self) || (v && v->kind == JN_JOIN))
+      return e;
+  }
+  struct jc_exp **as = jc_args(e, n, 0);
+  for (int i = 0; i < n; i++) {
+    if (jc_spec_let(env, as[i])) {
+      int v = jc_fresh(1);
+      *lets = jc_let(JE_LET1, v, as[i], *lets);
+      as[i] = jc_var(v);
+      *changed = true;
+    } else {
+      as[i] = jc_float_args(loop, env, as[i], lets, changed);
+    }
+  }
+  struct jc_exp *r = h;
+  for (int i = 0; i < n; i++)
+    r = jc_app(r, as[i]);
+  return r;
+}
+
+/* The lets of jc_float_args (a chain through their bodies, the last one
+ * first) around body. */
+static struct jc_exp *
+jc_wrap_lets(struct jc_exp *lets, struct jc_exp *body)
+{
+  while (lets) {
+    struct jc_exp *next = lets->b;
+    lets->b = body;
+    body = lets;
+    lets = next;
+  }
+  return body;
+}
+
 /* Compile an expression in tail position: its value is the value of the function. */
 static void
 jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct jc_exp *e)
@@ -3578,11 +3756,24 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
         env = jc_emit_pio_read(arity, depth, env, e->a, &pr, JPR_NODE, 0);
         jc_emit_r(JB_PUSH, JR_R0);
         jc_tail(loop, arity, depth + 1, jc_bind(env, e->var, JN_DIRECT, depth, false), e->b);
+      } else if (jc_spec_let(env, e->a)) {
+        jc_emit(JB_LET1)->var = e->var;
+        jc_spec_to_r0(arity, depth, env, e->a);
+        jc_emit_r(JB_PUSH, JR_R0);
+        jc_tail(loop, arity, depth + 1, jc_bind(env, e->var, JN_DIRECT, depth, false), e->b);
       } else {
+        struct jc_exp *lets = 0;
+        bool changed = false;
+        struct jc_exp *rhs = jc_float_args(loop, env, e->a, &lets, &changed);
+        if (changed) {
+          jc_tail(loop, arity, depth, env, jc_wrap_lets(lets, jc_let(JE_LET1, e->var, rhs, e->b)));
+          return;
+        }
         jc_emit(JB_LET1)->var = e->var;
         jc_to_r0(arity, depth, env, e->a);
         jc_emit_r(JB_PUSH, JR_R0);
-        jc_tail(loop, arity, depth + 1, jc_bind(env, e->var, JN_DIRECT, depth, jc_is_whnf(e->a)), e->b);
+        jc_tail(loop, arity, depth + 1, jc_bind(env, e->var, JN_DIRECT, depth,
+                                                jc_is_whnf(e->a) || jc_computed(env, e->a)), e->b);
       }
     }
     return;
@@ -3592,6 +3783,15 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
       env = jc_seq_arg(arity, depth, env, a);
       jc_tail(loop, arity, depth, env, b);
       return;
+    }
+    {
+      struct jc_exp *lets = 0;
+      bool changed = false;
+      struct jc_exp *r = jc_float_args(loop, env, e, &lets, &changed);
+      if (changed) {
+        jc_tail(loop, arity, depth, env, jc_wrap_lets(lets, r));
+        return;
+      }
     }
     struct jc_arr_io am;
     if (jc_match_arr_io(e, &am)) {
@@ -4397,6 +4597,18 @@ jc_expand(struct jc_block *b)
     I_LOAD(b->reg, JR_STK, a * WORD);
     I_LOADV(b->reg, b->reg, ARG_OFF, ty);
     break;
+  case JB_TEST_VALUE:
+    I_LOAD(JR_T0, JR_STK, a * WORD);
+    if (b->b)
+      I_LOAD(JR_T0, JR_T0, ARG_OFF);
+    jc_i2imm(JI_TBNZW, JR_T0, 0, b->l1, 1);
+    I_LOAD(JR_T1, JR_T0, 0);
+    if (ty == JT_INT)
+      I_CMP(JR_T1, JR_DINT);
+    else
+      I_CMPI(JR_T1, (int)MK_DATA_TAG(jc_tytag[ty]));
+    I_BCOND(JC_NE, b->l1);
+    break;
   case JB_EVAL_UNBOX_DIRECT: {
     int lslow = jc_fresh_lbl();
     int ldone = jc_fresh_lbl();
@@ -5113,6 +5325,9 @@ jc_pp_block(FILE *f, struct jc_block *b)
   case JB_SEQ_DIRECT:
   case JB_LET1: case JB_SELF_TAIL_CALL:
     fprintf(f, "%s %s", name, jc_varname(b->var));
+    break;
+  case JB_TEST_VALUE:
+    fprintf(f, "%s %s L%d", name, jc_varname(b->var), b->l1);
     break;
   case JB_SAVE:
     if (b->reg != JR_R0)

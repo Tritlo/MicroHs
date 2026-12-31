@@ -42,6 +42,16 @@ tryShow x = do
   r <- try (evaluate (let s = show x in length s `seq` s))
   return $ either (\ e -> "<" ++ show (e :: SomeException) ++ ">") id r
 
+-- As check2, with arguments that are thunks, not values.
+check2Lazy :: Show c => String -> (Double -> Double -> c) -> [(Double, Double)] -> IO (IO ())
+check2Lazy name f xys = do
+  let run h = mapM (\ (x, y) -> tryShow (h (x + 0.5) (y + 0.5))) xys
+  rs <- run f
+  let g = compile f
+  return $ do
+    cs <- run g
+    putStrLn $ name ++ ": " ++ unwords rs ++ (if cs == rs then "" else "  compiled: " ++ unwords cs)
+
 -- Run f on the inputs with its original graph; give the action that runs the
 -- compiled f on them inside the callback and prints the line.
 check :: Show b => String -> (a -> b) -> [a] -> IO (IO ())
@@ -217,6 +227,21 @@ ccallI x = c_labs x + 1
 ccallL :: Int64 -> Int64
 ccallL x = c_llabs x + 1
 
+-- Speculative values (Note [Speculative values] in jit.c): a lazy let, and an
+-- argument of a call, of total arithmetic or a compare on parameters.  With
+-- values the code computes it at once; with thunks it builds the graph.
+specLet :: Double -> Double -> Double
+specLet x y =
+  let s = x + y * 2
+      c = x > y
+  in  if y > 100 then 0 else if c then s else s + 1
+specArg :: Double -> Double -> Double
+specArg x y = doubling (x * y + 1) (2 :: Int)
+specLetArg :: Double -> Double -> Double
+specLetArg x y = let t = doubling (x - y) (1 :: Int) in if x > 2 then t + 1 else 0
+doubling :: Double -> Int -> Double
+doubling d n = if n == 0 then d else doubling (d * 2) (n - 1)
+
 main :: IO ()
 main = do
   let nan = 0 / 0 :: Double
@@ -271,6 +296,12 @@ main = do
     , check "caseDef" caseDef [0 .. 9]
     , check "stubby" stubby [0 .. 6]
     , checkRnf
+    , check2 "specLet" specLet [(1, 2), (3, 2), (1, 200)]
+    , check2Lazy "specLet lazy" specLet [(1, 2), (3, 2), (1, 200)]
+    , check2 "specArg" specArg [(1, 2), (3, 0.5)]
+    , check2Lazy "specArg lazy" specArg [(1, 2), (3, 0.5)]
+    , check2 "specLetArg" specLetArg [(1, 2), (3, 0.5)]
+    , check2Lazy "specLetArg lazy" specLetArg [(1, 2), (3, 0.5)]
     , check2 "ccall" ccall [(3, 4), (1, 1)]
     , check "ccallF" ccallF [0.5]
     , check "ccallI" ccallI [-7, minBound]

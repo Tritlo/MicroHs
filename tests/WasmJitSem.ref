@@ -46,6 +46,12 @@ rdDbl: 2.5
 caseDef: 6 8 7 8 8 8 8 8 8 8
 stubby: 1 3 9 27 77 215 593
 rnfAbort: 3.0
+specLet: 6.0 7.0 0.0
+specLet lazy: 7.5 8.5 0.0
+specArg: 12.0 10.0
+specArg lazy: 19.0 18.0
+specLetArg: 0.0 6.0
+specLetArg lazy: 0.0 6.0
 ccall: 5.927295218001612 2.199611725770543
 ccallF: 1.4794255
 ccallI: 8 -2147483647
