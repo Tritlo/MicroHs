@@ -41,6 +41,15 @@ dcmp nan 1: 0 0 0 0 0 1
 dcmp nan nan: 0 0 0 0 0 1
 dcmp 1 2: 1 1 0 0 0 1
 fcmp: 0 1 2
+tltI: True False True
+tleW: False False True
+tgeD: False True False
+tneD: True True True
+tgtF: False False False
+tlitI: True True False
+tcallI: False True
+tdivI: True False <divide by zero>
+tandD: True False False False
 fadd: 1.6777216e7 1.3
 rdW8: 130 256 128
 rdI8: -126 0 128

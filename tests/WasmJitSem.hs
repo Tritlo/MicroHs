@@ -197,6 +197,31 @@ dcmp k x y = case k of
   _ -> if x /= y then 1 else 0
 fcmp :: Float -> Float -> Int
 fcmp x y = (if x < y then 1 else 0) + (if x == y then 2 else 0)
+
+-- A comparison in tail position returns its Bool (Note [A comparison in
+-- tail position] in jit.c): signed, unsigned, Double with NaN, Float, a
+-- literal on the left, an operand that is a call of another compiled
+-- function, an operand that raises, and the second arm of &&.  Each does
+-- arithmetic on an operand, so that it is not the primitive itself, which
+-- compile declines.
+tltI :: Int -> Int -> Bool
+tltI x y = x < y * 2
+tleW :: Word -> Word -> Bool
+tleW x y = x <= y + 1
+tgeD :: Double -> Double -> Bool
+tgeD x y = x >= y * 0.5
+tneD :: Double -> Double -> Bool
+tneD x y = x /= y + 1
+tgtF :: Float -> Float -> Bool
+tgtF x y = x > y * 2
+tlitI :: Int -> Bool
+tlitI x = 5 < x * 3
+tcallI :: Int -> Bool
+tcallI x = letStep x 2 == 2 * x
+tdivI :: Int -> Int -> Bool
+tdivI x y = quot x y > 0
+tandD :: Double -> Double -> Bool
+tandD x y = x < 1 && y >= 2
 -- Float against Double.
 fadd :: Float -> Float -> Float
 fadd x y = 1 + (x + y)
@@ -609,6 +634,15 @@ main = do
     , check "dcmp nan nan" (\ k -> dcmp k nan nan) [0 .. 5]
     , check "dcmp 1 2" (\ k -> dcmp k 1 2) [0 .. 5]
     , check2 "fcmp" fcmp [(nanF, 1), (1, 2), (2, 2)]
+    , check2 "tltI" tltI [(1, 2), (2, 1), (minBound, 0)]
+    , check2 "tleW" tleW [(1, maxBound), (maxBound, 1), (3, 3)]
+    , check2 "tgeD" tgeD [(nan, 1), (1, 1), (0, 1)]
+    , check2 "tneD" tneD [(nan, nan), (1, 1), (0, 1)]
+    , check2 "tgtF" tgtF [(nanF, 1), (2, 1), (1, 2)]
+    , check "tlitI" tlitI [5, 6, minBound]
+    , check "tcallI" tcallI [0, 6]
+    , check2 "tdivI" tdivI [(7, 2), (-7, 2), (7, 0)]
+    , check2 "tandD" tandD [(0, 2), (0, 1), (1, 2), (nan, 3)]
     , check2 "fadd" fadd [(16777216, 1), (0.1, 0.2)]
     , check "rdW8" rdW8 [0, 1, 2]
     , check "rdI8" rdI8 [0, 1, 2]
