@@ -598,6 +598,65 @@ isBigE n k = if k <= 0 then (if n == 7 then error "seven" else n > 10) else isBi
 caseErr :: Int -> Int
 caseErr n = case isBigE n 2 of { True -> 1; False -> 2 }
 
+-- Strict arguments of a self loop (Note [Strict arguments of a self loop] in
+-- jit.c): a tail call of the function itself evaluates the arguments of the
+-- parameters that the function forces at entry, in the order of the seq
+-- chain, before the jump.
+walkS :: Int -> [Int] -> Int
+walkS a xs = case xs of { [] -> a + 1; _ : ys -> walkS a ys }
+-- The strict argument is a direct call of a function that has its own self
+-- loop: it walks a shared list of 100 cells.  No row reaches the end of a
+-- slice in compiled code: compiled code runs only in a JavaScript callback,
+-- where the slice is CALLBACK_SLICE (1,000,000,000 reductions, jsffi.h).
+walkCells :: [Int]
+walkCells = [1 .. 100]
+walkLoop :: [Int] -> Int -> Int -> Int
+walkLoop xs acc n = acc `seq` (if n == 0 then acc else walkLoop xs (walkS acc xs) (n - 1))
+-- The loop runs at the depth guard (1,000 nested calls of compiled code), so
+-- the direct call of its strict argument goes to the helper, which runs the
+-- original graph of walkS.  All three arguments come from the caller, so that
+-- the call of the loop is not a constant that the first run evaluates.
+deepStrict :: Int -> Int -> Int -> Int
+deepStrict k a n = if k == 0 then walkLoop walkCells a n else 1 + deepStrict (k - 1) a n
+-- Two strict parameters whose new arguments call a function that allocates,
+-- and a lazy third parameter, a new list cell that is used at the end.  Under
+-- +RTS -jgc each allocation collects.
+allocA :: Int -> Int -> Int
+allocA a k = if k <= 0 then a else allocA (a + length [k, a]) (k - 1)
+rootLoop :: Int -> Int -> [Int] -> Int -> Int
+rootLoop a b xs n = a `seq` b `seq` (if n == 0 then a + b + sum xs else rootLoop (allocA a 2) (allocA b 3) (n : xs) (n - 1))
+-- Two strict arguments that raise in the same iteration: the first in the
+-- order of the seq chain raises, as in the interpreter, in both orders.
+twoErr :: Int -> Int -> Int -> Int
+twoErr a b n = a `seq` b `seq` (if n == 0 then a + b else twoErr (if n == 3 then error "A" else a + n) (if n == 3 then error "B" else b + n) (n - 1))
+twoErrR :: Int -> Int -> Int -> Int
+twoErrR a b n = b `seq` a `seq` (if n == 0 then a + b else twoErrR (if n == 3 then error "A" else a + n) (if n == 3 then error "B" else b + n) (n - 1))
+-- A strict argument that raises, with the thunk of the call evaluated twice
+-- (checkLoopThrow).
+strictRaise :: Int -> Int -> Int
+strictRaise n acc = acc `seq` (if n == 0 then acc else strictRaise (n - 1) (if n == 7 then error "seven" else acc + n))
+-- The body matches before it forces acc, so acc is not forced at entry and
+-- its argument stays a thunk: the last one raises, but nothing forces it.
+matchFirst :: Int -> Int -> Int
+matchFirst n acc = case n of { 0 -> 0; _ -> acc `seq` matchFirst (n - 1) (if n == 1 then error "never" else acc + n) }
+-- The strict argument applies an unknown function, a parameter: the helper.
+unkLoop :: (Int -> Int) -> Int -> Int -> Int
+unkLoop f acc n = acc `seq` (if n == 0 then acc else unkLoop f (f acc) (n - 1))
+-- The direct call of the strict argument returns a constructor with fields,
+-- which the test after the call does not take as a value: the helper
+-- continues from the root.
+stepJ :: Maybe Int -> Int -> Maybe Int
+stepJ m k = if k <= 0 then (case m of { Nothing -> Just 0; Just x -> Just (x + 1) }) else stepJ m (k - 1)
+conLoop :: Maybe Int -> Int -> Maybe Int
+conLoop m n = m `seq` (if n == 0 then m else conLoop (stepJ m 1) (n - 1))
+-- The shape of a sum over a list: a Double accumulator, and a known compiled
+-- function in its new argument.
+data Item = IA Double | IB Double Double
+addItem :: Double -> Item -> Double
+addItem a it = case it of { IA t -> a + t; IB t u -> a + t * u }
+sumItems :: Double -> [Item] -> Double
+sumItems acc xs = acc `seq` (case xs of { [] -> acc; x : r -> sumItems (addItem acc x) r })
+
 checkDecl :: IO (IO ())
 checkDecl = do
   a <- primArrAlloc 8 (0 :: Int)
@@ -712,6 +771,16 @@ main = do
     , check "caseTri" caseTri [-3, 0, 5]
     , check "caseJust" caseJust [1, 3, 9]
     , check "caseErr" caseErr [4, 5, 20]
+    , check2 "walkLoop" (walkLoop walkCells) [(0, 1000), (5, 0)]
+    , check "deepStrict" (\ k -> deepStrict k 0 3) [999]
+    , check "rootLoop" (\ n -> rootLoop 0 0 [] n) [0, 5]
+    , check "twoErr" (\ n -> twoErr 0 0 n) [5, 2]
+    , check "twoErrR" (\ n -> twoErrR 0 0 n) [5, 2]
+    , checkLoopThrow "strictRaise" strictRaise
+    , check "matchFirst" (\ n -> matchFirst n 0) [4, 0]
+    , check "unkLoop" (\ n -> unkLoop (+ 3) 0 n) [5, 0]
+    , check "conLoop" (\ n -> conLoop Nothing n) [0, 4]
+    , check "sumItems" (\ n -> sumItems 0 [if even k then IA (fromIntegral k) else IB 1.5 (fromIntegral k) | k <- [1 .. n]]) [0, 10]
     , check2 "laterA" laterA [(1, 6)]
     , checkDecl
     , check2 "ccall" ccall [(3, 4), (1, 1)]

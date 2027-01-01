@@ -95,6 +95,16 @@ caseBool: 2 1 1
 caseTri: 10 20 30
 caseJust: -1 2 14
 caseErr: 2 <error: seven> 1
+walkLoop: 1000 5
+deepStrict: 1002
+rootLoop: 0 65
+twoErr: <error: A> 6
+twoErrR: <error: B> 6
+strictRaise: <error: seven> <error: seven> 15
+matchFirst: 0 0
+unkLoop: 15 0
+conLoop: Nothing Just 3
+sumItems: 0.0 67.5
 laterA: 873
 declOne: 30
 ccall: 5.927295218001612 2.199611725770543

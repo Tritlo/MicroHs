@@ -1563,6 +1563,8 @@ static struct {
   int             self_var;     /* the variable of the function itself, without a self loop, or JC_NOVAR */
   int             self_arity;
   int             self_entry_lbl; /* the start of a self loop on WebAssembly, or -1 */
+  int             strict[8];    /* the parameters that a self loop forces at entry, in order, */
+  int             nstrict;      /*   see Note [Strict arguments of a self loop] */
   int             max_push;     /* the most entries pushed below the stack pointer at entry */
   int             depth_base;   /* entries below the entry stack pointer = depth + depth_base */
   int             yield_lbl;    /* shared L_evala_yield stub for TAIL_JIT, or -1 */
@@ -3328,6 +3330,119 @@ from eng around a call.
 A stub of the native back end never takes the branch of JB_SPINE_OWN_TEST,
 which is empty there (the dump build has both forms of the same blocks). */
 
+/* Note [Strict arguments of a self loop]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A parameter of a function with a self loop on WebAssembly counts as forced
+at entry if the body of the function, after its lambdas, starts with a chain
+of seq on parameters, seq x1 (seq x2 (... e)), and the parameter is one of
+them (jc_self_strict).  The chain ends at the first expression that is not
+a seq of a parameter; a body that starts with a case, a let, a primitive, or
+a seq of something else has an empty chain.
+
+At a tail call of the function itself with all its arguments (JTK_SELF),
+jc_self_strict_args evaluates the arguments for x1, x2, ... before the jump,
+in the order of the chain, and passes their values instead.  Each argument
+that is not a value yet is built in a new slot, as a lazy let is, and forced
+there as a lazy let is (JB_SEQ_DIRECT; a direct call if it applies a known
+compiled function, see Note [Direct calls at the force of a lazy let]).  It
+evaluates all of them, so the ones evaluated are always the whole chain: no
+strict parameter after an unevaluated one is forced first.  The other
+arguments are built after the evaluations, as graphs, as before.
+
+Why the meaning stays the same: after the jump the next iteration runs its
+entry checks and pushes the function, which cannot throw except for a stack
+overflow and cannot be observed, and then forces x1, x2, ... in that order.
+So forcing the same arguments just before the jump, in the same order, gives
+the same values, or the same first exception or nontermination, at the same
+point against every other evaluation.  The current iteration has done all
+its work when it reaches the tail call.  A pattern match or evaluation before
+the seq in the body means the parameter is not forced at entry, and then
+nothing changes.  An exception in an evaluation comes before the store of the
+new arguments into the spine (JB_SPINE_UPDATE; on the first iteration the
+new spine and JB_OVERWRITE_REDEX), so the redex is still the application to
+the arguments of the iteration before, and a second evaluation of it raises
+the same exception.  The first entry of the function is not changed.
+
+Roots: during the evaluations, the thunk of each strict argument and then
+its value are in its slot of the frame, and so is each value before it; the
+collector scans the stack.  The other new arguments are built after the
+evaluations from the parameters and the slots of the frame, which are roots
+too.  No node that an evaluation can collect is held only in a register.
+
+Stack depth: each strict argument takes one slot, at the depth of the tail
+call plus the slots before it, and jc_tail counts it (jc_note_depth).  Its
+force is that of a lazy let: jc_let_force adds the arity of the callee to
+the depth of the force, because JI_CALL_JIT pushes the spine; the helper
+checks its own pushes.  The tail call after the evaluations counts its spine
+as before, from the deeper stack.
+
+Slice and depth guard: the evaluations come before the slice test of the
+jump (JB_TAIL_JIT, JB_SPINE_UPDATE).  A direct call in an evaluation has its
+own guard: at the depth guard, or with the slice at 1 or less, it calls the
+helper.  When the test of the jump finds the slice used up, the loop leaves
+to the evaluator (JH_YIELD) with the redex as the application to the new
+arguments, the strict ones as values.  Compiled code runs only in a
+JavaScript callback, where the slice is CALLBACK_SLICE (jsffi.h), so these
+slice tests fire only after that many reductions in one callback, and no
+test reaches them. */
+
+/* The parameters that the body forces at entry, the chain of seq on
+ * parameters at its start.  See Note [Strict arguments of a self loop]. */
+static void
+jc_self_strict(const int *params, int arity, struct jc_exp *body)
+{
+  enum node_tag op;
+  struct jc_exp *a, *b;
+  jc_cg.nstrict = 0;
+  while (jc_prim2(body, &op, &a, &b) && op == T_SEQ && a->kind == JE_VAR &&
+         jc_cg.nstrict < (int)(sizeof jc_cg.strict / sizeof jc_cg.strict[0])) {
+    int i = 0;
+    while (i < arity && params[i] != a->var)
+      i++;
+    if (i == arity)
+      break;
+    jc_cg.strict[jc_cg.nstrict++] = i;
+    body = b;
+  }
+}
+
+/* On WebAssembly, in the tail call e of the function itself with all its n
+ * arguments, at *depth in *env: evaluate the arguments for the parameters
+ * that the function forces at entry, in the order of the chain, each in a
+ * new slot, and return the call with their variables.  See Note [Strict
+ * arguments of a self loop]. */
+static struct jc_exp *
+jc_self_strict_args(int arity, int *depth, struct jc_env **env, struct jc_exp *e, int n)
+{
+  if (jc_cg.nstrict == 0)
+    return e;
+  int m;
+  struct jc_exp *h = jc_head(e, &m);
+  struct jc_exp **as = jc_args(e, n, 0);
+  for (int j = 0; j < jc_cg.nstrict; j++) {
+    struct jc_exp *x = as[jc_cg.strict[j]];
+    if (jc_is_whnf(x) || (x->kind == JE_VAR && jc_is_evaluated(*env, x->var)))
+      continue;                 /* a value already */
+    struct jc_env *xv = x->kind == JE_VAR ? jc_lookup(*env, x->var) : 0;
+    if (!xv || xv->kind != JN_DIRECT) {
+      /* Build it in a new slot, as a lazy let. */
+      int v = jc_fresh(1);
+      jc_emit(JB_LET1)->var = v;
+      jc_to_r0(arity, *depth, *env, x);
+      jc_emit_r(JB_PUSH, JR_R0);
+      struct jc_env *le = jc_bind(*env, v, JN_DIRECT, *depth, false);
+      jc_let_callee(*env, x, le);
+      *env = le;
+      *depth += 1;
+      jc_note_depth(*depth);
+      x = jc_var(v);
+    }
+    *env = jc_seq_arg(arity, *depth, *env, x);
+    as[jc_cg.strict[j]] = x;
+  }
+  return jc_apps(h, as, n);
+}
+
 /* The tail call of the function itself in a self loop on WebAssembly, when
  * the spine on the stack is the loop's own: the new arguments go into the
  * cells of the spine.  See Note [Self loops on WebAssembly]. */
@@ -4285,6 +4400,7 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
       return;
     }
     if (JC_WASM_BLOCKS && h->kind == JE_VAR && h->var == jc_cg.self_var && n == jc_cg.self_arity) {
+      e = jc_self_strict_args(arity, &depth, &env, e, n);
       jc_note_depth(n - entry_arity - jc_cg.depth_base);
       jc_tail_app(arity, depth, env, e, JTK_SELF, h, n, NIL_NODEPTR);
       return;
@@ -6637,6 +6753,7 @@ jc_fun1(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, in
     if (JC_WASM_BLOCKS && self != JC_NOVAR && jc_has_tail_self_call(self, arity, body)) {
       /* See Note [Self loops on WebAssembly]. */
       jc_cg.self_entry_lbl = jc_fresh_lbl();
+      jc_self_strict(params, arity, body);
       jc_emit_l(JB_LABEL, jc_cg.self_entry_lbl);
     }
     jc_emit(JB_PUSH_SELF_ENTRY);

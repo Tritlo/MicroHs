@@ -123,17 +123,17 @@ testjitwasm:
 
 # The semantics of compiled code of the JIT for WebAssembly against the
 # interpreter (WasmJitSem.ref): each instruction kind runs in compiled code,
-# 157 functions compile (the loop of declOne is declined and stays its graph),
+# 198 functions compile (the loop of declOne is declined and stays its graph),
 # with any heap and in the browser too (see the collection before the
-# compiles in WasmJitSem.hs), two compiled functions run their original graph
-# once, at the depth guard (sumRec and deepRec; one more would show a depth
-# left wrong), and the self loop sumLoop allocates no spine after its first
-# iteration.
+# compiles in WasmJitSem.hs), compiled functions run their original graph 5
+# times, at the depth guard (sumRec and deepRec once each, and 3 times under
+# deepStrict; one more would show a depth left wrong), and the self
+# loop sumLoop allocates no spine after its first iteration.
 testwasmjitsem:
 	MHSDIR=.. $(CRMHS) -temscripten_jit WasmJitSem -of.js && node f.js +RTS -v -RTS > WasmJitSem.tmp 2>&1 && \
 	  grep -v '^ ' WasmJitSem.tmp > WasmJitSem.out && diff WasmJitSem.ref WasmJitSem.out && \
-	  grep -E '^ +157 functions compiled' WasmJitSem.tmp && \
-	  grep -E ' calls of compiled code \(2 original graphs, 157 modules' WasmJitSem.tmp && \
+	  grep -E '^ +198 functions compiled' WasmJitSem.tmp && \
+	  grep -E ' calls of compiled code \(5 original graphs, 198 modules' WasmJitSem.tmp && \
 	  grep -E '^ sumLoop cells per iteration: 2$$' WasmJitSem.tmp && rm -f WasmJitSem.tmp
 
 # The Jit tests for the JIT for WebAssembly, each inside a callback, against the
