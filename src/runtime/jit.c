@@ -3233,6 +3233,10 @@ of its own spine:
     (loopHop).  After a caught exception the frame is gone; an evaluation
     of the redex again starts a new frame on those cells with JR_LR 0,
     which reads them but builds a new spine (loopDiv, loopErr).
+  * No other thread runs while the frame exists.  Compiled code runs only
+    while a JavaScript callback runs, where no reschedule can happen (see
+    Note [The WebAssembly JIT] in jit_wasm.c).  So no other thread can
+    evaluate the redex or read the cells between two iterations.
 
 An iteration keeps what a tail call of compiled code keeps, and skips what
 the entry of a function does:
