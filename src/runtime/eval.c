@@ -2558,13 +2558,45 @@ new_jit(struct engine *eng, const void *code, size_t bytes, uint32_t arity,
   return new_jit_raw(eng, code, bytes, arity, refs ? refs->size : 0, refs ? refs->array : NULL, orig);
 }
 #elif WANT_JIT_WASM
-/*
- * The code of a compiled function is a WebAssembly module with one function,
- * made by jit_wasm.c.  The loader compiles and instantiates it synchronously,
- * and puts the function into the function table of the runtime.  jd_code is
- * its index in the table, which is a C function pointer.  The module imports
- * the memory of the runtime and the helpers, which are C functions.
- */
+/* Note [The loader of a WebAssembly JIT module]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The code of a compiled function is one WebAssembly module, which jit_wasm.c
+makes.  The loader (jit_wasm_load) has this contract.  The JavaScript below
+is one implementation of it.  A host without JavaScript, for example
+wasmtime, implements the same contract as a host function.
+
+Input: the bytes of one module, and the table indices of the helpers, in the
+order h0, h1, h2 (jit_wasm_eval, jit_wasm_alloc1, jit_wasm_raise).
+
+Imports: a module imports only from "env".  Each import resolves so:
+  * env.memory: the memory of the runtime.
+  * env.h<k>, for k less than the number of helpers: the function at the
+    table index of helper k.
+  * env.t<i>, where i is decimal digits: the function at index i of the
+    table of the runtime.  That is a C function that compiled code calls
+    directly, or the f of a compiled function that it tail-calls (Note [Tail
+    calls of compiled code] in jit_wasm.c).  The slot must not be empty.
+Any other import, or an import that does not resolve, rejects the module.
+
+Export: one function f, (eng, node, base) -> node, all i32 (see jit_wasm.c).
+
+Result: the index of a new slot of the table that holds f, or -1 when the
+module is rejected: the engine does not compile it, the instantiation fails,
+or an import does not resolve.  The loader writes the reason to the console,
+and the time that it used to *ms.  new_jit_raw_try counts a rejected module
+(jit_wasm_rejected: +RTS -v, mhs_jit_counter(8)), and the function stays
+its original graph.
+
+The table: the loader gets a free slot from the runtime (addFunction; the
+table grows when necessary, -sALLOW_TABLE_GROWTH), and it writes f only into
+that slot.  The D_JIT descriptor owns the slot (jd_code).  On wasm32 a C
+function pointer is an index of the table, so the evaluator calls jd_code as
+a C function.  When the collector frees the descriptor, jit_code_free gives
+the slot back (removeFunction), and a later module can get it.  The slots of
+the helpers and of the C functions do not change while the runtime runs.
+
+The loader compiles synchronously.  Chromium permits a synchronous compile
+on the main thread up to 8 MB; a module is much smaller. */
 static tag_t jit_wasm_eval(struct engine *eng, tag_t n);
 static tag_t jit_wasm_alloc1(struct engine *eng, tag_t r0);
 static void jit_wasm_raise(struct engine *eng, int exn);
@@ -2577,9 +2609,7 @@ EM_JS(int, jit_wasm_load, (const uint8_t *bytes, int len, const int *helpers, in
   var r = -1;
   try {
     var mod = new WebAssembly.Module(HEAPU8.subarray(bytes, bytes + len));
-    /* The imports: env.memory; env.h<k>, helper k of eval.c; env.t<index>, the
-     * C function at that index of the table, which compiled code calls directly.
-     * Any other import rejects the module. */
+    /* See Note [The loader of a WebAssembly JIT module]. */
     var env = {};
     WebAssembly.Module.imports(mod).forEach(function(im) {
       var m;
