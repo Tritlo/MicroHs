@@ -105,6 +105,9 @@ matchFirst: 0 0
 unkLoop: 15 0
 conLoop: Nothing Just 3
 sumItems: 0.0 67.5
+caseCons: 68 107
+evalCons: 136 214
+seqCons: 4 7
 laterA: 873
 declOne: 30
 ccall: 5.927295218001612 2.199611725770543

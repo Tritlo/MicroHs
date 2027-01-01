@@ -657,6 +657,51 @@ addItem a it = case it of { IA t -> a + t; IB t u -> a + t * u }
 sumItems :: Double -> [Item] -> Double
 sumItems acc xs = acc `seq` (case xs of { [] -> acc; x : r -> sumItems (addItem acc x) r })
 
+-- A compiled function that returns a constructor with fields leaves its
+-- spine on the stack, and the helper returns the constructor without evali
+-- when the spine holds all its fields (jit_wasm_eval in eval.c).  The
+-- constructors: one field (Just), three fields (K3), two fields with the
+-- constructor number 2 (Tg2), the compact pair, which compiled code returns
+-- compacted, and K3 applied to one argument, which the application gets its
+-- other two arguments from (conPart n 2 7 8), or does not (seqCons).  The
+-- sites: the scrutinee of a case (a direct call, after which the helper
+-- continues from the root), a case on a thunk (the slow path of
+-- JB_EVAL_CONSTR), and seq.  Each consumer evaluates each thunk twice: the
+-- second time the node is the constructor already.
+data K3 = K3 Int Int Int
+data Tg = Tg0 | Tg1 Int | Tg2 Int Int
+conOne :: Int -> Int -> Maybe Int
+conOne n k = if k <= 0 then Just (n + 1) else conOne n (k - 1)
+conThree :: Int -> Int -> K3
+conThree n k = if k <= 0 then K3 n (n + 1) (n + 2) else conThree n (k - 1)
+conIdx2 :: Int -> Int -> Tg
+conIdx2 n k = if k <= 0 then Tg2 n (n * 3) else conIdx2 n (k - 1)
+conPair :: Int -> Int -> (Int, Int)
+conPair n k = if k <= 0 then (n, n * 5) else conPair n (k - 1)
+conPart :: Int -> Int -> (Int -> Int -> K3)
+conPart n k = if k <= 0 then K3 n else conPart n (k - 1)
+caseCons :: Int -> Int
+caseCons n =
+  (case conOne n 2 of { Just a -> a; Nothing -> 0 })
+  + (case conThree n 2 of K3 a b c -> a * b + c)
+  + (case conIdx2 n 2 of { Tg2 a b -> a - b; Tg1 a -> a; Tg0 -> 0 })
+  + (case conPair n 2 of (a, b) -> a + b)
+  + (case conPart n 2 7 8 of K3 a b c -> a + b * c)
+useCons :: Maybe Int -> K3 -> Tg -> (Int, Int) -> K3 -> Int -> Int
+useCons m t g p q k =
+  if k <= 0 then 0
+  else (case m of { Just a -> a; Nothing -> 0 }) + (case t of K3 a b c -> a * b + c)
+       + (case g of { Tg2 a b -> a - b; Tg1 a -> a; Tg0 -> 0 }) + (case p of (a, b) -> a + b)
+       + (case q of K3 a b c -> a + b * c) + useCons m t g p q (k - 1)
+evalCons :: Int -> Int
+evalCons n = useCons (conOne n 2) (conThree n 2) (conIdx2 n 2) (conPair n 2) (conPart n 2 7 8) 2
+seqAll :: Maybe Int -> K3 -> Tg -> (Int, Int) -> (Int -> Int -> K3) -> Int -> Int
+seqAll m t g p f k =
+  if k <= 0 then (case f 1 2 of K3 a b c -> a + b + c)
+  else m `seq` t `seq` g `seq` p `seq` f `seq` seqAll m t g p f (k - 1)
+seqCons :: Int -> Int
+seqCons n = seqAll (conOne n 2) (conThree n 2) (conIdx2 n 2) (conPair n 2) (conPart n 2) 2
+
 checkDecl :: IO (IO ())
 checkDecl = do
   a <- primArrAlloc 8 (0 :: Int)
@@ -781,6 +826,9 @@ main = do
     , check "unkLoop" (\ n -> unkLoop (+ 3) 0 n) [5, 0]
     , check "conLoop" (\ n -> conLoop Nothing n) [0, 4]
     , check "sumItems" (\ n -> sumItems 0 [if even k then IA (fromIntegral k) else IB 1.5 (fromIntegral k) | k <- [1 .. n]]) [0, 10]
+    , check "caseCons" caseCons [1, 4]
+    , check "evalCons" evalCons [1, 4]
+    , check "seqCons" seqCons [1, 4]
     , check2 "laterA" laterA [(1, 6)]
     , checkDecl
     , check2 "ccall" ccall [(3, 4), (1, 1)]
