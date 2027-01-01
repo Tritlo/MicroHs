@@ -247,6 +247,35 @@ doubling d n = if n == 0 then d else doubling (d * 2) (n - 1)
 sumLoop :: Int -> Int -> Int
 sumLoop acc n = if n == 0 then acc else acc `seq` sumLoop (acc + n) (n - 1)
 
+-- A direct call of compiled code (Note [Direct calls of compiled code] in
+-- jit_wasm.c), deeper than the depth guard, where the helper takes over.
+sumRec :: Int -> Int
+sumRec n = if n == 0 then 0 else n + sumRec (n - 1)
+
+-- Mutual recursion: the function calls a lifted helper directly, and the
+-- helper calls the function through its forwarding stub and the helper of the
+-- runtime, because the function is compiled after the helper.
+evenSum :: Int -> Int
+evenSum n = if n <= 0 then 0 else n + oddSum (n - 1) * 2
+oddSum :: Int -> Int
+oddSum n = if n <= 0 then 1 else n * 3 + evenSum (n - 2) + evenSum (n - 1)
+
+-- Exceptions thrown through direct calls, and caught, more often than the
+-- depth guard allows; compiled code must run after them (the count of original
+-- graphs in the target does not grow).
+throwAt :: Int -> Int
+throwAt n = if n == 0 then error "boom" else 1 + throwAt (n - 1)
+checkThrows :: IO (IO ())
+checkThrows = do
+  let run f = do
+        rs <- mapM (\ k -> tryShow (f (k `rem` 7))) [1 .. 1500 :: Int]
+        return (show (length (filter ((== "<error:") . take 7) rs)) ++ " caught")
+  r <- run throwAt
+  let g = compile throwAt
+  return $ do
+    c <- run g
+    putStrLn $ "throwAt: " ++ r ++ (if c == r then "" else "  compiled: " ++ c)
+
 main :: IO ()
 main = do
   let nan = 0 / 0 :: Double
@@ -308,6 +337,10 @@ main = do
     , check2 "specLetArg" specLetArg [(1, 2), (3, 0.5)]
     , check2Lazy "specLetArg lazy" specLetArg [(1, 2), (3, 0.5)]
     , check2 "sumLoop" sumLoop [(0, 100000), (5, 0)]
+    , check "sumRec" sumRec [10, 3000]
+    , check "evenSum" evenSum [0, 10, 20]
+    , checkThrows
+    , check "sumRec after throws" sumRec [10, 500]
     , check2 "ccall" ccall [(3, 4), (1, 1)]
     , check "ccallF" ccallF [0.5]
     , check "ccallI" ccallI [-7, minBound]

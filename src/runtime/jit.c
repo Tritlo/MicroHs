@@ -220,6 +220,9 @@ enum jc_iop {
   JI_CCALL_ARG,                 /* load C ABI arg a (ty='d'/'f'/'g') from JR_R0 (b=0) or C stack (b=1) */
   JI_CCALL_CALL,                /* call C function imm64 (rel branch or scratch reg x16/r11) */
   JI_CCALL_RET,                 /* convert C return value of type ty ('d'/'f'/'i'/'u') into JR_R0 */
+  JI_CALL_JIT,                  /* WebAssembly: evaluate R0, an application of a compiled function with a
+                                   arguments, calling it directly (imm -1: the function at index imm64 of
+                                   the table; -2: this function); see Note [Direct calls of compiled code] */
 #if JIT_WASM_DUMP
   JI_COUNT,                     /* add 1 to the counter at the address imm64 (x86-64) */
 #endif
@@ -234,9 +237,9 @@ static const char *const jc_iopname[] = {
   "CPOP2", "CSUB", "UNLINK_JF", "UBFXW", "ANDIW_BITS", "ORI1", "BIC1", "SHRIW", "ADDSTKW", "FMOVTO",
   "FMOVFROM", "FADD", "FSUB", "FMUL", "FDIV", "FNEG", "FRINTZ", "FRINTM", "FRINTP", "FRINTN", "SCVTF",
   "UCVTF", "FCVTZS", "FCVT", "FCMP", "CHECK_RNF", "EV_SAVE", "EV_LOAD", "CCALL_ARG", "CCALL_CALL",
-  "CCALL_RET",
+  "CCALL_RET", "CALL_JIT",
 };
-_Static_assert(sizeof jc_iopname / sizeof jc_iopname[0] == JI_CCALL_RET + 1, "jc_iopname");
+_Static_assert(sizeof jc_iopname / sizeof jc_iopname[0] == JI_CALL_JIT + 1, "jc_iopname");
 
 struct jc_insn {
   uint8_t     op;               /* enum jc_iop */
@@ -2789,6 +2792,8 @@ jc_emit_arith2(int depth, enum node_tag op, struct jc_prim p, int rhs_in_t0, int
  * with the variables that became known to be evaluated.
  * save_depth is how many of {JR_T2, JR_T3} are currently holding outer saved LHS values.
  * The value of a variable is the payload of its value node, whatever its type. */
+static void jc_direct_callee(struct jc_env *env, struct jc_exp *e, struct jc_block *k);
+
 static struct jc_env *
 jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty, int save_depth)
 {
@@ -2940,6 +2945,7 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
   k->ty = (uint8_t)ty;
   k->a = depth;
   k->b = jc_cg.cpush;
+  jc_direct_callee(env, e, k);
   return env;
 }
 
@@ -3476,6 +3482,34 @@ jc_wrap_lets(struct jc_exp *lets, struct jc_exp *body)
     lets = next;
   }
   return body;
+}
+
+/* On WebAssembly, if e is an application of a compiled function with all its
+ * arguments, mark the evaluation k of it as a direct call: l3 is 1 for the
+ * function itself, 2 for the compiled function imm, and l2 the number of
+ * arguments.  See Note [Direct calls of compiled code] in jit_wasm.c. */
+static void
+jc_direct_callee(struct jc_env *env, struct jc_exp *e, struct jc_block *k)
+{
+  int n;
+  struct jc_exp *h = jc_head(jc_unwrap_boxed_id(env, e), &n);
+  if (!JC_WASM_BLOCKS || n == 0 || h->kind != JE_VAR)
+    return;
+  if (h->var == jc_cg.self_var && n == jc_cg.self_arity) {
+    k->l3 = 1;
+    k->l2 = n;
+    return;
+  }
+  struct jc_env *ve = jc_lookup(env, h->var);
+  /* A forwarding stub that does not know its function yet (jc_mkstub) would
+   * only return to the helper: leave that call to the helper. */
+  if (ve && ve->kind == JN_REF && !is_VIRT(ve->ref) && FUN(ve->ref).node_bits == MK_DATA_TAG(D_JIT) &&
+      (int)JIT(ve->ref)->jd_arity == n &&
+      !(JIT(ve->ref)->jd_nrefs == 1 && JIT(ve->ref)->jd_refs[0].node_bits == combI.node_bits)) {
+    k->l3 = 2;
+    k->l2 = n;
+    k->imm = ve->ref.node_bits;
+  }
 }
 
 /* Compile an expression in tail position: its value is the value of the function. */
@@ -4663,8 +4697,17 @@ jc_expand(struct jc_block *b)
     break;
   }
   case JB_EVAL_UNBOX: {
-    int r_insn = jc_ninsns;
-    jc_x_jit_evala(r_insn, b->a, b->b, 0);
+    if (jc_wasm && b->l3) {
+      struct jc_insn *ci = jc_insn(JI_CALL_JIT);
+      ci->a = (uint8_t)b->l2;
+      ci->imm = b->l3 == 1 ? -2 : -1;
+      if (b->l3 == 2)
+        ci->imm64 = (uint64_t)(uintptr_t)JIT((NODEPTR){ .node_bits = (tag_t)b->imm })->jd_code;
+      ci->cmt = b->l3 == 1 ? "self" : "jit_code";
+    } else {
+      int r_insn = jc_ninsns;
+      jc_x_jit_evala(r_insn, b->a, b->b, 0);
+    }
     I_LOADV(JR_R0, JR_R0, ARG_OFF, ty);
     break;
   }
@@ -5525,6 +5568,9 @@ jwd_usedef(const struct jc_insn *i, uint32_t *use, uint32_t *def)
     u = i->imm == JH_JIT_EVALA ? R(JR_R0) : 0;
     d = i->imm == JH_JIT_EVALA ? R(JR_R0) : R(JR_R1);
     break;
+  case JI_CALL_JIT:             /* a nested evaluation of R0 */
+    u = d = R(JR_R0);
+    break;
   case JI_MOV: case JI_MOVW: case JI_NEG: case JI_NOT: case JI_CLZ: case JI_CTZ: case JI_POPCNT:
   case JI_ADDI: case JI_SUBI: case JI_SHLI: case JI_SHRI: case JI_SARI: case JI_SUBSIW:
   case JI_LOAD: case JI_LOADU: case JI_LOADM: case JI_UBFXW: case JI_ANDIW_BITS: case JI_ORI1:
@@ -5577,8 +5623,9 @@ jwd_kinds(const struct jc_insn *i, int dep, const uint8_t *in, uint8_t *out, int
   case JI_CPUSH: out[JR_BASE + dep] = (uint8_t)KIND(i->a); break;
   case JI_CPOP: out[i->a] = in[JR_BASE + dep - 1]; break;
   case JI_CHECK_RNF: out[JR_T1] = JWK_NONE; break;            /* the native code changes T1 */
+  case JI_CALL_JIT:
   case JI_CALL_ABS:             /* what the native helper does not keep */
-    if (i->imm == JH_JIT_EVALA) {
+    if (i->op == JI_CALL_JIT || i->imm == JH_JIT_EVALA) {
       out[JR_R0] = JWK_PTR;
       out[JR_R1] = out[JR_R2] = out[JR_T0] = out[JR_T1] = out[JR_T2] = out[JR_T3] = JWK_NONE;
     } else {
@@ -5680,9 +5727,9 @@ jwd_gc_live(const struct jc_insn *is, int n, int nlabels)
   size_t len = 0;
   jwd_gcnote[0] = 0;
   for (int k = 0; k + 1 < n; k++) {
-    if (is[k].op != JI_CALL_ABS || dep[k] < 0)
+    if ((is[k].op != JI_CALL_ABS && is[k].op != JI_CALL_JIT) || dep[k] < 0)
       continue;
-    bool eval = is[k].imm == JH_JIT_EVALA;
+    bool eval = is[k].op == JI_CALL_JIT || is[k].imm == JH_JIT_EVALA;
     uint32_t after = lr[k + 1] & ~(eval ? 1u << JR_R0 : 1u << JR_R1);
     uint64_t cafter = lc[k + 1];
     const uint8_t *kr = &kin[(size_t)k * nk];
@@ -5899,7 +5946,7 @@ jc_inventory(FILE *f, struct jc_block *blocks, const struct jc_insn *is, int n, 
   int *lbl = jc_alloc((size_t)(nlabels + 1) * sizeof(int));
   int *dep = jc_alloc((size_t)(n + 1) * sizeof(int));
   uint32_t *live = jc_alloc((size_t)(n + 1) * sizeof(uint32_t));
-  int ops[JI_CCALL_RET + 1] = { 0 }, helpers[16] = { 0 }, jumps[16] = { 0 };
+  int ops[JI_CALL_JIT + 1] = { 0 }, helpers[16] = { 0 }, jumps[16] = { 0 };
   for (int l = 0; l <= nlabels; l++)
     lbl[l] = -1;
   for (int i = 0; i < n; i++) {

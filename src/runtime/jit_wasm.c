@@ -27,14 +27,20 @@
  *       R0, which the native helper keeps; the module keeps it in a local.
  *   import env.h2       void jit_wasm_raise(struct engine *eng, int k)
  *       JH_STACKERR (k = 0), JH_DIV0 (1), JH_OVF (2).  It does not return.
- *   import env.t<i>     the C function at index i of the table of the
- *       runtime, which the module calls (JI_CCALL_CALL); its type is that of
- *       ffi_sig.  sqrt is f64.sqrt.
- * Before each call of a helper and before each return, f writes stack_ptr,
- * bump_ptr, bump_end, and glob_slice to eng; after a call it reads them
- * again.  No other register is read again: at a call that can collect
- * garbage, only unboxed values live in locals (the dump build of jit.c
- * checks this, see jwd_gc_live).
+ *   import env.t<i>     the function at index i of the table of the runtime:
+ *       a C function that the module calls (JI_CCALL_CALL), of the type of
+ *       ffi_sig (sqrt is f64.sqrt instead); or the f of another compiled
+ *       function (JI_JMP_ABS -1, JI_CALL_JIT), of the type of f.
+ * The host's loader resolves the imports when it instantiates the module.
+ * Before each call of a helper and before each return, f writes those of
+ * stack_ptr, bump_ptr, bump_end, and glob_slice that it changes to eng; after
+ * a call it reads those that it uses again.  No other register is read
+ * again: at a call that can collect garbage, only unboxed values live in
+ * locals (the dump build of jit.c checks this, see jwd_gc_live).
+ * The fields of eng that f reads and writes, by offsetof: stack_ptr,
+ * bump_ptr, bump_end, glob_slice, stack_limit, doing_rnf, and for a direct
+ * call (JI_CALL_JIT) jit_depth and num_jit_calls, with the depth guard
+ * JIT_WASM_MAX_DEPTH of eval.c.
  */
 
 /* Note [The WebAssembly JIT]
@@ -97,6 +103,43 @@ calls.  The callee returns to our caller, the evaluator or jit_wasm_eval,
 with the node to continue with.  If the callee is still a forwarding stub,
 it returns the function it forwards to, as before. */
 
+/* Note [Direct calls of compiled code]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A nested evaluation of an application of a compiled function with all its
+arguments (JI_CALL_JIT) does in the module what jit_wasm_eval does for it,
+without the call of the helper: it pushes the spine of the application,
+counts the reduction, and calls the f of the function directly, with the
+stack pointer before the spine as base.  It keeps the rules of the D_JIT
+case: below the depth guard (jit_depth, JIT_WASM_MAX_DEPTH) and with the
+slice not used up, else it calls the helper; compiled code runs only inside
+a callback; and the front end emits it only with all the arguments.  It
+increments jit_depth and num_jit_calls, and decrements jit_depth after the
+call.  If the function returns a value node (a data tag of D_INT to D_WEAK,
+or a compact constructor) with nothing left on the stack, that is the
+value.  Otherwise the evaluation goes on in the helper, from the root of
+what is on the stack above base, as jit_wasm_eval does.  Only the registers
+of the evaluator and R0 live across a nested evaluation, so the
+temporaries are free here.
+
+Binding.  The callee is the function itself (a call of its own f), or a
+compiled function that exists when this one is compiled: its f is an import
+(env.t<index>) that the loader resolves at instantiation, so the callee's
+module must be instantiated first.  A function of the same compilation that
+is compiled later is still a forwarding stub that does not know its
+function (jc_mkstub); the front end leaves a call of it to the helper, as
+before (jc_direct_callee).  So in mutual recursion one direction is direct
+and the other goes through the stub and the helper.  Nothing depends on how
+a JavaScript host resolves an import beyond this order.
+
+Exceptions.  An exception, or an rnf abort, unwinds through direct calls
+with longjmp, past the decrements of jit_depth; each place that catches
+restores jit_depth (see Note [The WebAssembly JIT]).
+
+Collections.  A direct call follows the allocation of its application by
+the caller, and the callee can collect.  Under +RTS -jgc every allocation
+after a slow path takes the slow path, which collects, so a collection
+happens before each direct call and in each callee that allocates. */
+
 static const char *const ja_rname[JR_NUM] = {
   [JR_R0] = "R0", [JR_R1] = "R1", [JR_R2] = "R2",
   [JR_T0] = "T0", [JR_T1] = "T1", [JR_T2] = "T2", [JR_T3] = "T3",
@@ -126,7 +169,7 @@ static const char *ja_why;      /* why the backend declined the function */
 static void
 ja_text(const struct jc_insn *i, char *buf, size_t size)
 {
-  const char *op = i->op <= JI_CCALL_RET ? jc_iopname[i->op] : "?";
+  const char *op = i->op <= JI_CALL_JIT ? jc_iopname[i->op] : "?";
   switch (i->op) {
   case JI_LABEL:
     snprintf(buf, size, "L%d:", i->imm);
@@ -310,6 +353,9 @@ enum {
 };
 
 #define JW_MAX_ARGS 16          /* the most arguments of a C call, as JC_MAX_CCALL_ARGS */
+#if !WANT_JIT_WASM
+#define JIT_WASM_MAX_DEPTH 1000 /* JIT_WASM_DUMP: only the shape of the code */
+#endif
 
 /* The helpers that a module imports, in the order of eval.c (new_jit_raw_try). */
 enum { JW_EVAL, JW_ALLOC1, JW_RAISE, JW_NHELPERS };
@@ -472,6 +518,8 @@ static uint32_t
 ja_writes(const struct jc_insn *x)
 {
   switch (x->op) {
+  case JI_CALL_JIT:
+    return (1u << JR_R0) | (1u << JR_STK) | (1u << JR_SLICE) | (1u << JR_T2) | (1u << JR_T3);
   case JI_PUSH: case JI_POP: case JI_ADDSTKW:
     return (1u << JR_STK) | (x->op == JI_POP ? 1u << x->a : 0);
   case JI_POP2:
@@ -870,6 +918,121 @@ ja_insn(const struct jc_insn *x, int j, int *dp)
       ja_decline("a jump to an unknown helper");
     }
     break;
+  case JI_CALL_JIT: {
+    /* See Note [Direct calls of compiled code].  T3 is the base. */
+#if WANT_JIT_WASM
+    int depth_off = (int)offsetof(struct engine, jit_depth);
+    int calls_off = (int)offsetof(struct engine, num_jit_calls);
+#else
+    int depth_off = 0, calls_off = 0;   /* JIT_WASM_DUMP: only the shape of the code */
+#endif
+    C(W_BLOCK); C(WT_VOID);     /* done */
+    C(W_BLOCK); C(WT_VOID);     /* slow: evaluate R0 with the helper */
+    /* The depth guard and the slice. */
+    GET(JL_ENG);
+    C(W_I32_LOAD); MEMARG(depth_off);
+    I32(JIT_WASM_MAX_DEPTH);
+    C(0x4e);                    /* i32.ge_s */
+    C(W_BR_IF); jb_u32(&jw.code, 0);
+    GETR(JR_SLICE);
+    I64(1);
+    C(W_I64_LE_S);
+    C(W_BR_IF); jb_u32(&jw.code, 0);
+    GETR(JR_STK);
+    SETR(JR_T3);
+    for (int k = 0; k < a; k++) {   /* push the spine; R0 := the function */
+      GETR(JR_STK);
+      I64(JC_PTR_SIZE);
+      C(W_I64_SUB);
+      SETR(JR_STK);
+      ja_store(JR_R0, JR_STK, 0, JC_PTR_SIZE);
+      ja_load(JR_R0, JR_R0, 0, JC_PTR_SIZE);
+    }
+    GETR(JR_SLICE);
+    I64(1);
+    C(W_I64_SUB);
+    SETR(JR_SLICE);
+    GET(JL_ENG);
+    GET(JL_ENG);
+    C(W_I32_LOAD); MEMARG(depth_off);
+    I32(1);
+    C(0x6a);                    /* i32.add */
+    C(W_I32_STORE); MEMARG(depth_off);
+    GET(JL_ENG);
+    GET(JL_ENG);
+    C(W_I32_LOAD); MEMARG(calls_off);
+    I32(1);
+    C(0x6a);
+    C(W_I32_STORE); MEMARG(calls_off);
+    ja_save_state();
+    GET(JL_ENG);
+    GETR(JR_R0);
+    C(W_I32_WRAP_I64);
+    GETR(JR_T3);
+    C(W_I32_WRAP_I64);
+    C(W_CALL);
+    jb_u32(&jw.code, x->imm == -2 ? (uint32_t)(JW_NHELPERS + jw.ncfun) : ja_import((uint32_t)x->imm64, ""));
+    C(W_I64_EXTEND_I32_U);
+    SETR(JR_R0);
+    GET(JL_ENG);
+    GET(JL_ENG);
+    C(W_I32_LOAD); MEMARG(depth_off);
+    I32(1);
+    C(0x6b);                    /* i32.sub */
+    C(W_I32_STORE); MEMARG(depth_off);
+    ja_load_state();
+    /* Something left on the stack: the helper goes on from its root. */
+    GETR(JR_STK);
+    GETR(JR_T3);
+    C(W_I64_NE);
+    C(W_IF); C(WT_VOID);
+    ja_load(JR_R0, JR_T3, -JC_PTR_SIZE, JC_PTR_SIZE);
+    GETR(JR_T3);
+    SETR(JR_STK);
+    C(W_BR); jb_u32(&jw.code, 1);
+    C(W_END);
+    /* A value node is the value: a data node (bit 0 of its tag) of D_INT to
+     * D_WEAK, or a compact constructor (above D_JIT).  An application (a
+     * pointer in its tag), an indirection, and anything else go to the
+     * helper, as in jit_wasm_eval. */
+    GETR(JR_R0);
+    C(W_I32_WRAP_I64);
+    I32(2);
+    C(W_I32_AND);
+    C(W_BR_IF); jb_u32(&jw.code, 0);
+    ja_load(JR_T2, JR_R0, 0, JC_PTR_SIZE);
+    GETR(JR_T2);
+    C(W_I32_WRAP_I64);
+    I32(1);
+    C(W_I32_AND);
+    C(W_I32_EQZ);
+    C(W_BR_IF); jb_u32(&jw.code, 0);
+    GETR(JR_T2);
+    I64(MK_DATA_TAG(D_JIT));
+    C(W_I64_GT_U);
+    GETR(JR_T2);
+    I64(MK_DATA_TAG(D_INT));
+    C(W_I64_GE_U);
+    GETR(JR_T2);
+    I64(MK_DATA_TAG(D_WEAK));
+    C(W_I64_LE_U);
+    C(W_I32_AND);
+    C(0x72);                    /* i32.or */
+    C(W_BR_IF); jb_u32(&jw.code, 1);
+    C(W_END);                   /* slow */
+    ja_save_state();
+    GET(JL_ENG);
+    GETR(JR_R0);
+    C(W_I32_WRAP_I64);
+    C(W_CALL);
+    jb_u32(&jw.code, JW_EVAL);
+    C(W_I64_EXTEND_I32_U);
+    SETR(JR_R0);
+    ja_load_state();
+    C(W_END);                   /* done */
+    jw.cmpk = 0;
+    break;
+  }
   case JI_CALL_ABS:
     if (x->imm != JH_JIT_EVALA && x->imm != JH_ALLOC1_SLOW)
       ja_decline("a call of an unknown helper");
@@ -1298,7 +1461,7 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
       sig[1 + x->imm2] = 0;
       if (!(strcmp(x->cmt, "sqrt") == 0 && strcmp(sig, "dd") == 0))
         (void)ja_import((uint32_t)x->imm64, sig);
-    } else if (x->op == JI_JMP_ABS && x->imm == -1) {
+    } else if ((x->op == JI_JMP_ABS || x->op == JI_CALL_JIT) && x->imm == -1) {
       (void)ja_import((uint32_t)x->imm64, "");
     }
   }
