@@ -2602,6 +2602,7 @@ on the main thread up to 8 MB; a module is much smaller. */
 static tag_t jit_wasm_eval(struct engine *eng, tag_t n);
 static tag_t jit_wasm_alloc1(struct engine *eng, tag_t r0);
 static void jit_wasm_raise(struct engine *eng, int exn);
+counter_t jit_wasm_declined(const char **why);   /* jit.c */
 static counter_t jit_wasm_modules;      /* the modules loaded */
 static counter_t jit_wasm_rejected;     /* the modules that the loader rejected */
 static double jit_wasm_load_ms;         /* the time to compile and instantiate them */
@@ -2645,7 +2646,8 @@ jit_code_finish_write(struct engine *eng)
  * 2 modules loaded, 3 nested evaluations, 4 allocation slow paths of compiled
  * code, 5 milliseconds to load the modules, 6 compilations that compile asked
  * for, 7 those declined (compile returned the original node), 8 modules rejected
- * at load.
+ * at load, 9 functions that the back end kept as their graph inside a
+ * compilation (see Note [Declines per function] in jit.c).
  * A double, so that a count is exact beyond 2^31. */
 EMSCRIPTEN_KEEPALIVE double
 mhs_jit_counter(int k)
@@ -2663,6 +2665,7 @@ mhs_jit_counter(int k)
   case 6: return (double)eng->num_jit_compiles;
   case 7: return (double)eng->num_jit_declined;
   case 8: return (double)jit_wasm_rejected;
+  case 9: return (double)jit_wasm_declined(NULL);
   default: return -1;
   }
 }
@@ -16466,6 +16469,12 @@ print_stats(struct engine *eng, size_t file_size, heapoffs_t start_size, counter
   }
   PRINT("%"PCOMMA"15"PRIcounter" compilations declined (of %"PCOMMA""PRIcounter" that compile asked for)\n",
         eng->num_jit_declined, eng->num_jit_compiles);
+  {
+    const char *why = NULL;
+    counter_t kept = jit_wasm_declined(&why);
+    PRINT("%"PCOMMA"15"PRIcounter" functions kept as their graph%s%s%s\n", kept,
+          kept && why ? " (the last: " : "", kept && why ? why : "", kept && why ? ")" : "");
+  }
   PRINT("%"PCOMMA"15"PRIcounter" modules rejected at load\n", jit_wasm_rejected);
 #endif
   PRINT("%15.2fs jit compiler expired time = %3.1f%%\n",

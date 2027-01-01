@@ -137,10 +137,12 @@ testwasmjitsem:
 # so they run without +RTS -j.  TEST.jitref has the functions that each test
 # compiles and declines.  JITGC=1 adds the collection stress, +RTS -jgc.
 # JitWasmAuto and JitWasmResched use +RTS -jgc31 instead: with a collection at
-# each allocation of compiled code they run for hours.
+# each allocation of compiled code they run for hours.  Both groups run, and
+# the target fails at the end if one of them failed.
 testjitwasmall:
-	MHSDIR=.. sh jitwasm.sh "$(CRMHS)" JitWasm JitWasmCompile JitWasmSelfLoop JitWasmCCall JitWasmSeqDiv
-	MHSDIR=.. JITGCN=31 sh jitwasm.sh "$(CRMHS)" JitWasmAuto JitWasmResched
+	MHSDIR=.. sh jitwasm.sh "$(CRMHS)" JitWasm JitWasmCompile JitWasmSelfLoop JitWasmCCall JitWasmSeqDiv; a=$$?; \
+	  MHSDIR=.. JITGCN=31 sh jitwasm.sh "$(CRMHS)" JitWasmAuto JitWasmResched; b=$$?; \
+	  [ $$a = 0 ] && [ $$b = 0 ]
 
 testjscallback:
 	MHSDIR=.. $(CRMHS) -temscripten JSCallback -of.js && node f.js > JSCallback.out 2>&1 && diff JSCallback.ref JSCallback.out

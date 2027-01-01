@@ -6,7 +6,8 @@
 # +RTS -v of the JIT build must count calls of compiled code.  If TEST.jitref
 # exists, it has the counts that +RTS -v must report: "compiled N" (functions
 # compiled), "declined N" (calls of compile that returned the original node),
-# and "rejected N" (modules rejected at load).  Lines that start with '#' are
+# "kept N" (functions that the back end kept as their graph inside a
+# compilation), and "rejected N" (modules rejected at load).  Lines that start with '#' are
 # comments; they give the reason for each decline.  So a function that falls
 # back to the interpreter fails the test, although its output stays the same.
 # With JITGC only the rejected count is checked: the collector reduces the
@@ -41,6 +42,7 @@ for spec in "$@"; do
   elif [ -f $t.jitref ] && grep -v '^#' $t.jitref | grep "${JITGC:+^rejected}" > $t.jwref && \
        ! sed -n -e 's/^ *\([0-9,]*\) functions compiled.*/compiled \1/p' \
          -e 's/^ *\([0-9,]*\) compilations declined.*/declined \1/p' \
+         -e 's/^ *\([0-9,]*\) functions kept as their graph.*/kept \1/p' \
          -e 's/^ *\([0-9,]*\) modules rejected.*/rejected \1/p' $t.jwjit | tr -d , | \
          grep "${JITGC:+^rejected}" | diff $t.jwref - > $t.jwdiff; then
     echo "$t: the counts of the JIT differ from $t.jitref, see $t.jwdiff"; fail=1
