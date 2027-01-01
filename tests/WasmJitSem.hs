@@ -702,6 +702,23 @@ seqAll m t g p f k =
 seqCons :: Int -> Int
 seqCons n = seqAll (conOne n 2) (conThree n 2) (conIdx2 n 2) (conPair n 2) (conPart n 2) 2
 
+-- The parameter u is outside the chain, next to the strict parameter acc,
+-- and gets an argument that raises if it is forced; the loops never force it
+-- (n < 0 does not occur).  u is just before acc, just after it, and just
+-- before it in a local loop with a free variable k, which lifting makes the
+-- first parameter.  A strict position one off in either direction forces the
+-- argument of u and raises.  MicroHs drops a parameter that the body does not
+-- use, and it keeps a call of the loop with a constant first argument as a
+-- partial application, so u is used in a branch and the first parameter
+-- changes.
+unusedBefore :: Int -> Int -> Int -> Int
+unusedBefore n u acc = acc `seq` (if n == 0 then acc else if n < 0 then u else unusedBefore (n - 1) (error "unused") (acc + n))
+unusedAfter :: Int -> Int -> Int -> Int
+unusedAfter n acc u = acc `seq` (if n == 0 then acc else if n < 0 then u else unusedAfter (n - 1) (acc + n) (error "unused"))
+unusedLocal :: Int -> Int -> Int
+unusedLocal k n0 = go n0 n0 0
+  where go n u acc = acc `seq` (if n == 0 then acc + k else if n < 0 then u else go (n - 1) (error "unused") (acc + n * k))
+
 checkDecl :: IO (IO ())
 checkDecl = do
   a <- primArrAlloc 8 (0 :: Int)
@@ -829,6 +846,9 @@ main = do
     , check "caseCons" caseCons [1, 4]
     , check "evalCons" evalCons [1, 4]
     , check "seqCons" seqCons [1, 4]
+    , check "unusedBefore" (\ n -> unusedBefore n n 0) [0, 5]
+    , check "unusedAfter" (\ n -> unusedAfter n 0 n) [0, 5]
+    , check "unusedLocal" (\ n -> unusedLocal (n + 3) n) [0, 5]
     , check2 "laterA" laterA [(1, 6)]
     , checkDecl
     , check2 "ccall" ccall [(3, 4), (1, 1)]
