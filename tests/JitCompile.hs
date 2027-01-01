@@ -764,6 +764,25 @@ testSpec = do
   cs <- sequence (probes cLet cOne cDiv cNest)
   print (cs == rs)
 
+-- A tail call of compiled code whose cells do not fit in the run of free
+-- cells takes its slow path.  countDown is recursive, so compiling tailWrap
+-- compiles it as a function of its own, and tailWrap tail-calls it with an
+-- argument of eight cons cells.  Many calls cross the ends of runs of free
+-- cells: in one run of this test the slow path is taken about 1,800 times.
+countDown :: Int -> [Int] -> [Int]
+countDown n acc = if n == 0 then acc else countDown (n - 1) (n : acc)
+
+tailWrap :: Int -> [Int] -> [Int]
+tailWrap n acc = if n == 0 then acc else countDown (n - 1) (n : n : n : n : n : n : n : n : acc)
+
+testTailSlow :: IO ()
+testTailSlow = do
+  let run f = go (200000 :: Int) 0
+        where go i s = if i == 0 then s else let s' = s + sum (f 3 [i `rem` 1000]) in s' `seq` go (i - 1) s'
+  print (run tailWrap)
+  w <- compileIO tailWrap
+  print (run w == run tailWrap)
+
 testArrAndCase :: IO ()
 testArrAndCase = do
   a1 <- primArrAlloc 8 (1 :: Int)
@@ -995,6 +1014,8 @@ main = do
   testSubtract
   -- Speculative values: lazy lets of total arithmetic computed at once.
   testSpec
+  -- The slow path of a tail call of compiled code.
+  testTailSlow
   -- A compiled loop is preempted.
   spin' <- compileIO spinTo
   tid <- forkIO (void (evaluate (spin' (-1) 0)))
