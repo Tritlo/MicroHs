@@ -83,9 +83,10 @@ extern char L_jit_resume[];
 #if WANT_JIT_WASM
 /* The most nested calls of compiled code; a deeper D_JIT runs its original graph. */
 #define JIT_WASM_MAX_DEPTH 1000
-/* +RTS -jgc: a collection at each allocation slow path and each nested
- * evaluation of compiled code, to test that compiled code keeps no node
- * pointer only in a local across a call that can collect. */
+/* +RTS -jgc: a collection at each allocation slow path of compiled code, and
+ * at the first allocation of each nested evaluation, to test that compiled
+ * code keeps no node pointer only in a local across a call that can collect.
+ * See Note [Roots of a nested evaluation]. */
 static int jit_gc_stress;
 /* There are no assembly helpers: the back end names a helper by its number. */
 static void * const evala_jit_helpers[13];
@@ -10901,6 +10902,32 @@ arity_virt(struct engine *eng, NODEPTR h)
  * stack pointer, the slice, and the run of free cells) to eng before it calls
  * one, and reads it again after the call. */
 
+/* Note [Roots of a nested evaluation]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Compiled code calls jit_wasm_eval with the operand in R0.  The operand can be
+a new node, and then only R0 refers to it.  A collection frees a node that no
+root refers to.  So the operand must be a root at the first point where a
+collection can occur.
+
+jit_wasm_eval allocates no cells.  A collection can occur only in the code
+that it calls: compiled code, or evali.
+  * Before it calls compiled code, it pushes the spine of the operand.  The
+    root of that spine is the operand, or the target of its indirections.
+    After the call, the result is again in a local until the next push or
+    call, and nothing allocates between them.
+  * evali gets the operand, or the bottom entry of this frame, as its
+    argument.  evali pushes an application before it allocates, and
+    slice_end pushes its node before it can collect.  After evali returns,
+    nothing allocates.
+  * A value, a constructor, a function, or a partial application returns
+    without an allocation.  Compiled code then has it in R0 again.
+
++RTS -jgc tests this argument.  At the entry of jit_wasm_eval it empties the
+run of free cells and sets the free floor, as ext_alloc_add does.  So the
+first allocation after the entry collects, wherever it occurs: in evali, in
+a C primitive, or in compiled code (jit_wasm_alloc1).  An operand that is not
+a root at that point is freed and its cell is used again. */
+
 /* JH_JIT_EVALA: evaluate n.  As L_evala does, return the head of the spine of
  * the value, with the spine pushed: a constructor with fields, or a partial
  * application, is its head, and its applications are on the stack.
@@ -10919,11 +10946,10 @@ jit_wasm_eval(struct engine *eng, tag_t t)
   NODEPTR n;
   n.node_bits = t;
   eng->num_jit_evals++;
-  if (jit_gc_stress) {
-    PUSH(n);                    /* the operand can be a new thunk that only R0 has */
-    gc(eng);
-    n = TOP(0);                 /* the collection can have redirected it */
-    POP(1);
+  if (jit_gc_stress && !eng->gc_depth) {
+    /* The first allocation collects, see Note [Roots of a nested evaluation]. */
+    eng->bump_ptr = eng->bump_end = 0;
+    eng->gc_free_floor = eng->params.heap_size + 1;
   }
   NODEPTR *base = eng->stack_ptr;   /* the frame of this evaluation */
   for (;;) {

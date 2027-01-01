@@ -10,8 +10,8 @@
 # comments; they give the reason for each decline.  So a function that falls
 # back to the interpreter fails the test, although its output stays the same.
 # RTSFLAGS ('+' between two flags) are given to the JIT build only, e.g.
-# JitWasm:-H40k.  With JITGC=1 the JIT build also runs with +RTS -jgc (a
-# collection at each helper call of compiled code).
+# JitWasm:-H40k.  With JITGC=1 the JIT build also runs with +RTS -jgc
+# (collections at the helper calls of compiled code, see eval.c).
 mhs=$1
 shift
 fail=0
