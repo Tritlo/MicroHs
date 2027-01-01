@@ -3,7 +3,7 @@
 # function (add3p); and 1 compilation whose root is an array write.
 # 3 kept as their graph: array writes, which version 1 of the WebAssembly JIT
 # does not compile.
-compiled 475
+compiled 503
 declined 6
 kept 3
 rejected 0

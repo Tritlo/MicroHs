@@ -719,6 +719,48 @@ unusedLocal :: Int -> Int -> Int
 unusedLocal k n0 = go n0 n0 0
   where go n u acc = acc `seq` (if n == 0 then acc + k else if n < 0 then u else go (n - 1) (error "unused") (acc + n * k))
 
+-- Strict constructor wrappers at a lazy let (Note [Strict constructor
+-- wrappers at a lazy let] in jit.c): the record with five strict fields of
+-- JitCompile, whose cells for each element the make target pins (a thunk in
+-- place of the constructor takes more cells when it is forced), and a
+-- 3-field and a 4-field strict constructor, the smallest wrappers that reach
+-- the table (the extraction copies a wrapper of at most JC_INLINE application
+-- nodes into its uses).  Each compiled function builds each type at a second
+-- site too, so that its wrapper is a definition of the request, and each let
+-- variable is used in two arguments of the tail call, so that the let stays
+-- in the body of the loop with arguments that the loop has evaluated.
+data R5 = R5 !Int !Int !Int !Int !Int | R5n
+data R3 = R3 !Int !Int !Int | R3n
+data R4 = R4 !Int !Int !Int !Int | R4n
+r5Sum :: [R5] -> Int
+r5Sum xs = sum [case p of { R5 a b c d e -> a + b + c + d + e; R5n -> 0 } | p <- xs]
+r5Loop :: Int -> Int -> R5 -> [R5] -> [R5]
+r5Loop n s q acc = n `seq` s `seq` (if n == 0 then q : R5 s 0 0 0 0 : acc else
+  let a = n + 1
+      b = n * 2
+      c = a + b
+      d = n - 1
+      p = R5 n a b c d
+  in r5Loop (n - 1) (s + a + b + c + d) p (p : acc))
+r34Loop :: Int -> R3 -> R4 -> [R3] -> [R4] -> Int
+r34Loop n c0 d0 cs ds = n `seq` (if n == 0
+  then sum [case c of { R3 u v w -> u + v + w; R3n -> 0 } | c <- c0 : R3 n n n : cs]
+       + sum [case d of { R4 u v w x -> u + v + w + x; R4n -> 0 } | d <- d0 : R4 n n n n : ds]
+  else let m = n * 2
+           c = R3 n m n
+           d = R4 n m n m
+       in r34Loop (n - 1) c d (c : cs) (d : ds))
+checkR5Cells :: IO (IO ())
+checkR5Cells = do
+  let g = compile (\ n -> r5Sum (r5Loop n 0 R5n []))
+  _ <- return $! r5Sum (r5Loop 2 0 R5n [])
+  return $ do
+    s0 <- getStats
+    _ <- return $! g 1000
+    s1 <- getStats
+    let per = (fromIntegral (cellsAllocated s1 - cellsAllocated s0) :: Double) / 1000
+    putStrLn $ " strict record cells per element: " ++ show (round per :: Int)
+
 checkDecl :: IO (IO ())
 checkDecl = do
   a <- primArrAlloc 8 (0 :: Int)
@@ -849,6 +891,9 @@ main = do
     , check "unusedBefore" (\ n -> unusedBefore n n 0) [0, 5]
     , check "unusedAfter" (\ n -> unusedAfter n 0 n) [0, 5]
     , check "unusedLocal" (\ n -> unusedLocal (n + 3) n) [0, 5]
+    , check "r5Loop" (\ n -> r5Sum (r5Loop n 0 R5n [])) [0, 10]
+    , checkR5Cells
+    , check "r34Loop" (\ n -> r34Loop n R3n R4n [] []) [0, 4]
     , check2 "laterA" laterA [(1, 6)]
     , checkDecl
     , check2 "ccall" ccall [(3, 4), (1, 1)]

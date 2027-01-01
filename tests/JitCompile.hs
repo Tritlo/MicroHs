@@ -11,7 +11,7 @@ import Data.Word
 import Foreign.Marshal.Array
 import Foreign.Ptr
 import Control.Concurrent(forkIO, killThread, threadDelay)
-import Control.Exception(ArithException, evaluate, try)
+import Control.Exception(ArithException, SomeException, evaluate, try)
 import Control.Monad(void)
 import Mhs.Compile
 import System.Directory(removeFile)
@@ -558,6 +558,89 @@ testStrictCon = do
   r2 <- try (evaluate (cSSC (1 `quot` 0) 2)) :: IO (Either ArithException Int)
   print r2
 
+-- Strict constructor wrappers at a lazy let (Note [Strict constructor
+-- wrappers at a lazy let] in jit.c).  A wrapper is in the table of a request
+-- only if the request uses it at two sites or more and it has more than
+-- JC_INLINE application nodes; else the extraction copies it into its uses.
+-- So each compiled function builds its type at a second site too, and the
+-- types have at least three fields.  The let variable is used in two
+-- arguments of the tail call, so that the let stays in the body of the loop
+-- and its arguments stay variables that the loop has evaluated.  P5: all arguments values (the rewrite); a strict argument
+-- that raises (no rewrite: not a value); a top-level constant that raises
+-- (no rewrite: a reference is not a value); the wrapper applied to three of
+-- its five arguments and later to the other two (no rewrite).  revL: a
+-- function of the same shape that stores its arguments in reverse order.
+-- PL: two lazy fields whose arguments raise and are never read.
+data P5 = P5 !Int !Int !Int !Int !Int | P5n
+data Rv = Rv Int Int Int Int Int | Rvn
+data PL = PL !Int !Int !Int Int Int | PLn
+
+p5Sum :: [P5] -> Int
+p5Sum xs = sum [case p of { P5 a b c d e -> a + b + c + d + e; P5n -> 0 } | p <- xs]
+
+p5Loop :: Int -> Int -> P5 -> [P5] -> [P5]
+p5Loop n s q acc = n `seq` s `seq` (if n == 0 then q : P5 s 0 0 0 0 : acc else
+  let a = n + 1
+      b = n * 2
+      c = a + b
+      d = n - 1
+      p = P5 n a b c d
+  in p5Loop (n - 1) (s + a + b + c + d) p (p : acc))
+
+p5Bad :: Int -> [P5]
+p5Bad n = n `seq` (let p = P5 n (n `quot` 0) n n n in [p, p, P5 n n n n n])
+
+p5Boom :: Int
+p5Boom = error "p5Boom"
+
+p5Ref :: Int -> [P5]
+p5Ref n = n `seq` (let p = P5 n p5Boom n n n in [p, p, P5 n n n n n])
+
+p5Part :: Int -> [P5]
+p5Part n = n `seq` (let f = P5 n (n + 1) (n + 2) in [f n n, f 1 2, P5 n n n n n])
+
+revL :: Int -> Int -> Int -> Int -> Int -> Rv
+revL a b c d e = a `seq` b `seq` c `seq` d `seq` e `seq` Rv e d c b a
+
+rvSum :: [Rv] -> Int
+rvSum xs = sum [case r of { Rv u v w x y -> u * 10000 + v * 1000 + w * 100 + x * 10 + y; Rvn -> 0 } | r <- xs]
+
+rvLoop :: Int -> Int -> Rv -> [Rv] -> [Rv]
+rvLoop n s q acc = n `seq` s `seq` (if n == 0 then q : revL s 0 0 0 0 : acc else
+  let a = n + 1
+      b = n + 2
+      c = n + 3
+      d = n + 4
+      r = revL n a b c d
+  in rvLoop (n - 1) (s + a + b + c + d) r (r : acc))
+
+plSum :: [PL] -> Int
+plSum xs = sum [case q of { PL a b c _ _ -> a + b + c; PLn -> 0 } | q <- xs]
+
+plLoop :: Int -> Int -> PL -> [PL] -> [PL]
+plLoop n s q acc = n `seq` s `seq` (if n == 0 then q : PL s 0 0 0 0 : acc else
+  let a = n + 1
+      p = PL n a n (n `quot` 0) (a `quot` 0)
+  in plLoop (n - 1) (s + a) p (p : acc))
+
+raised :: Either SomeException a -> Bool
+raised = either (const True) (const False)
+
+testLazyCon :: IO ()
+testLazyCon = do
+  _ <- evaluate (p5Sum (p5Loop 2 0 P5n []) + rvSum (rvLoop 2 0 Rvn []) + plSum (plLoop 2 0 PLn []))
+  let cLoop = compile (\ n -> p5Sum (p5Loop n 0 P5n []))
+      cBad = compile p5Bad
+      cRef = compile p5Ref
+      cPart = compile (\ n -> p5Sum (p5Part n))
+      cRv = compile (\ n -> rvSum (rvLoop n 0 Rvn []))
+      cPl = compile (\ n -> plSum (plLoop n 0 PLn []))
+  print (cLoop 10, p5Sum (p5Loop 10 0 P5n []), cPart 3, cRv 4, rvSum (rvLoop 4 0 Rvn []), cPl 5)
+  print (length (cBad 3), length (cRef 3))
+  r1 <- try (evaluate (p5Sum (cBad 3)))
+  r2 <- try (evaluate (p5Sum (cRef 3)))
+  print (raised r1, raised r2)
+
 -- Comparisons in tail position that return a Bool: Int, Word, Int64, Word64,
 -- Double with NaN and infinities, and a literal on either side.  The seq
 -- keeps each one a function of its own, not the primitive.
@@ -928,6 +1011,8 @@ main = do
   testJoinAndSeq
   -- Strict constructor wrapper beta-reduction and strictness ordering.
   testStrictCon
+  -- Strict constructor wrappers at a lazy let.
+  testLazyCon
   -- Bit-counting primops (T_CLZ, T_CTZ, T_POPCOUNT, and 64-bit variants).
   testBitOps
   -- Commuted case/app, nested case elimination, and open-coded A.read/A.write.

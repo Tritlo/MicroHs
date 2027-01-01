@@ -3856,6 +3856,8 @@ makes a direct call for an operand that applies a known compiled function),
 and the same condition code, flipped when jc_emit_cmp moves a literal to the
 right. */
 
+static struct jc_exp *jc_lazy_con(struct jc_env *env, struct jc_exp *e);
+
 /* Compile an expression in tail position: its value is the value of the function. */
 static void
 jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct jc_exp *e)
@@ -4153,6 +4155,12 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
         jc_emit_r(JB_PUSH, JR_R0);
         jc_tail(loop, arity, depth + 1, jc_bind(env, e->var, JN_DIRECT, depth, false), e->b);
       } else {
+        /* See Note [Strict constructor wrappers at a lazy let]. */
+        struct jc_exp *con = jc_lazy_con(env, e->a);
+        if (con) {
+          jc_tail(loop, arity, depth, env, jc_let(JE_LET1, e->var, con, e->b));
+          return;
+        }
         struct jc_exp *lets = 0;
         bool changed = false;
         struct jc_exp *rhs = jc_float_args(loop, env, e->a, &lets, &changed);
@@ -8056,6 +8064,86 @@ jc_beta_con(struct jc_con_wrap *ws, int nws, struct jc_exp *e, bool strict_ctx)
   }
 }
 
+/* Note [Strict constructor wrappers at a lazy let]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+MicroHs gives a constructor with strict fields a wrapper function,
+\p0 .. p(k-1) -> seq p_i (... (C a0 .. a(n-1))).  jc_match_con_wrap finds
+the wrappers among the definitions of a request: each field is a parameter,
+in at most one field, or a literal or a constructor.  jc_beta_con puts the
+body of a wrapper in place of a call with all its arguments in a strict
+context.  jc_lazy_con does the same for a lazy let, let x = w e0 .. e(k-1)
+in b, when the argument of each parameter in the seq chain of w is a value
+at the let: jc_is_whnf, or a variable that jc_is_evaluated gives (a
+reference, JN_REF, never counts).  It takes every shape that
+jc_match_con_wrap takes.
+
+The let then gets C f0 .. f(n-1) in place of the call.  A field gets the
+argument of its parameter, or it keeps its literal or constructor.  The
+argument of a parameter that w does not force goes into its field as it is,
+a thunk or a value, as w stores it.  The argument of a parameter that is in
+no field is dropped, because w does not use it.  The let builds the
+constructor, and the code knows that x is evaluated.
+
+Why the meaning is the same: w forces only the parameters of its chain.
+Their arguments are values, so the forces do nothing, and no evaluation can
+fail or not end.  Then w builds C from the same nodes, so the fields are the
+same, and the strict fields hold values.  x is one node in both forms, so
+the sharing is the same.  The work of the thunk was the call of w only, so
+nothing is evaluated earlier or twice.  The let allocates the n cells of the
+constructor in place of the k cells of the spine of the thunk, and w does not
+allocate the constructor later, when the thunk is forced.
+
+Reach: the wrappers among the definitions of the request, as for
+jc_beta_con.  A wrapper is a definition only if the request uses it at two
+sites or more and it has more than JC_INLINE application nodes (jc_prog);
+else the extraction copies its body into each use, a chain of seq that this
+rule does not take.  So a wrapper of one or two fields never reaches the
+table.  A wrapper that an earlier request compiled is a reference to its
+compiled node, and it is not in the table either.  jc_compile owns jc_wraps and
+jc_nwraps for one request.  It sets them to 0 in its first lines, because a
+jc_fail in an earlier request leaves by a longjmp and does not clear them. */
+
+static struct jc_con_wrap *jc_wraps;  /* the wrappers of the request, see the Note above */
+static int jc_nwraps;
+
+/* The constructor that the lazy let of e builds in place of its thunk, or 0.
+ * See Note [Strict constructor wrappers at a lazy let]. */
+static struct jc_exp *
+jc_lazy_con(struct jc_env *env, struct jc_exp *e)
+{
+  int n;
+  struct jc_exp *h = jc_head(e, &n);
+  if (h->kind != JE_VAR)
+    return 0;
+  struct jc_env *hv = jc_lookup(env, h->var);
+  if (!hv || hv->kind != JN_REF)
+    return 0;
+  for (int wi = 0; wi < jc_nwraps; wi++) {
+    struct jc_con_wrap *w = &jc_wraps[wi];
+    if (w->var != h->var || w->arity != n)
+      continue;
+    struct jc_exp **args = jc_args(e, n, 0);
+    for (int i = 0; i < w->nseqs; i++) {
+      struct jc_exp *a = args[w->seq_idx[i]];
+      if (!jc_is_whnf(a) && !(a->kind == JE_VAR && jc_is_evaluated(env, a->var)))
+        return 0;
+    }
+    struct jc_exp *res = jc_leaf(w->con);
+    for (int j = 0; j < w->cn; j++) {
+      struct jc_exp *f = w->cargs[j];
+      if (f->kind == JE_VAR)
+        for (int m = 0; m < n; m++)
+          if (w->params[m] == f->var) {
+            f = args[m];
+            break;
+          }
+      res = jc_app(res, f);
+    }
+    return res;
+  }
+  return 0;
+}
+
 /* Compile the code that jx_extract has extracted.  Returns the compiled
  * function, or NIL if the code is not a function with parameters. */
 static NODEPTR
@@ -8064,6 +8152,8 @@ jc_compile(void)
   int ndefs;
   struct jc_exp *e, *body;
   struct jc_env *env;
+  jc_wraps = 0;                 /* see Note [Strict constructor wrappers at a lazy let] */
+  jc_nwraps = 0;
   struct jc_def *defs = jc_prog(&ndefs, &e, &env);
   if (jc_debug & JD_EXTRACT)
     jc_pp_prog("extracted", defs, ndefs, e);
@@ -8095,6 +8185,8 @@ jc_compile(void)
     if (jc_match_con_wrap(&defs[i], &wraps[nwraps]))
       nwraps++;
   }
+  jc_wraps = wraps;
+  jc_nwraps = nwraps;
   if (nwraps > 0) {
     for (int i = 0; i < ndefs; i++)
       defs[i].exp = jc_beta_con(wraps, nwraps, defs[i].exp, true);
@@ -8141,8 +8233,10 @@ jc_compile(void)
     e = e->a;
   }
   int root_arity = jc_peel_lams(e, &body);
-  if (root_arity == 0)
+  if (root_arity == 0) {
+    jc_nwraps = 0;
     return NIL_NODEPTR;
+  }
 
   /* The other definitions can use each other, so first make a stub for each.
    * They can also use the function itself, which then needs a stub too. */
@@ -8189,6 +8283,7 @@ jc_compile(void)
   NODEPTR res = jc_lifted_fun(env, &id, self, jx[0].orig, e, self, 0, 0);
   if (!is_NIL(self_stub))
     JIT(self_stub)->jd_refs[0] = JIT(self_stub)->jd_orig = res;
+  jc_nwraps = 0;
   return res;
 }
 

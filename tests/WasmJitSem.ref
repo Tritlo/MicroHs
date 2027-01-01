@@ -111,6 +111,8 @@ seqCons: 4 7
 unusedBefore: 0 15
 unusedAfter: 0 15
 unusedLocal: 3 128
+r5Loop: 0 854
+r34Loop: 0 110
 laterA: 873
 declOne: 30
 ccall: 5.927295218001612 2.199611725770543
