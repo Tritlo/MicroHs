@@ -3697,9 +3697,10 @@ jc_wrap_lets(struct jc_exp *lets, struct jc_exp *body)
 }
 
 /* On WebAssembly, if e is an application of a compiled function with all its
- * arguments, mark the evaluation k of it as a direct call: l3 is 1 for the
- * function itself, 2 for the compiled function imm, and l2 the number of
- * arguments.  See Note [Direct calls of compiled code] in jit_wasm.c. */
+ * arguments, mark the evaluation k of it, at depth k->a, as a direct call:
+ * l3 is 1 for the function itself, 2 for the compiled function imm, and l2
+ * the number of arguments, which JI_CALL_JIT pushes without a check.  See
+ * Note [Direct calls of compiled code] in jit_wasm.c. */
 static void
 jc_direct_callee(struct jc_env *env, struct jc_exp *e, struct jc_block *k)
 {
@@ -3710,6 +3711,7 @@ jc_direct_callee(struct jc_env *env, struct jc_exp *e, struct jc_block *k)
   if (h->var == jc_cg.self_var && n == jc_cg.self_arity) {
     k->l3 = 1;
     k->l2 = n;
+    jc_note_depth(k->a + n);    /* JI_CALL_JIT pushes the spine */
     return;
   }
   NODEPTR f = jc_known_jit(env, h->var);
@@ -3718,6 +3720,7 @@ jc_direct_callee(struct jc_env *env, struct jc_exp *e, struct jc_block *k)
     k->l2 = n;
     k->imm = f.node_bits;
     (void)jc_add_ref(f);        /* keeps the callee alive, see Note [Direct calls of compiled code] */
+    jc_note_depth(k->a + n);    /* JI_CALL_JIT pushes the spine */
   }
 }
 

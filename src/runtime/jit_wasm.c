@@ -116,7 +116,10 @@ A nested evaluation of an application of a compiled function with all its
 arguments (JI_CALL_JIT) does in the module what jit_wasm_eval does for it,
 without the call of the helper: it pushes the spine of the application,
 counts the reduction, and calls the f of the function directly, with the
-stack pointer before the spine as base.  It keeps the rules of the D_JIT
+stack pointer before the spine as base.  The pushes have no stack check of
+their own: the front end adds the arity to the depth of the site
+(jc_note_depth in jc_direct_callee and jc_let_force), so the check at the
+entry of the function (JB_CHECK_STACK) covers them.  It keeps the rules of the D_JIT
 case: below the depth guard (jit_depth, JIT_WASM_MAX_DEPTH) and with the
 slice not used up, else it calls the helper; compiled code runs only inside
 a callback; and the front end emits it only with all the arguments.  The
