@@ -4571,12 +4571,35 @@ f to m arguments (the look-through): a lazy let of the same function, or a
 parameter of a lifted function whose caller passes such a let, or such a
 parameter of its own.  The lifter finds these (jc_lift_pap) and gives each
 lifted function what its caller passes (struct jc_pap, in jc_lift_helper).
-Then n is m plus the arguments of the right side.  At a force, jc_let_force
-puts f in imm of the block if n is the arity of f, and adds the arity to
-the depth of the force, because JI_CALL_JIT pushes the spine without a
-check.  The force of a let of a call of the function itself uses the
-helper: the code does not have the node of the function as a constant.  No
-force in the game's prediction needs it.
+Then n is m plus the arguments of the right side.
+
+The condition of the hint on a parameter.  jc_lift_helper makes a function
+of an expression e of the parent: its parameters are first the free
+variables v1 .. vk of e, in that order, and then the lambdas of e.  The
+parent gets the call `lift v1 .. vk` in place of e.  When e is recursive
+(let v = d in v), each use of v in d becomes that same call, so a call of
+the function itself, also from a function that is lifted out of it later,
+passes v1 .. vk in the first k places again, where they are its own
+parameters or parameters that hold them.  No other expression names the
+lifted function.  So each call passes the value of the parent's vi in place
+i.  Parameter i (i < k) gets the hint if the parent binds vi by a let to a
+partial application of a compiled function that exists now, or vi is a
+parameter of the parent with such a hint (jc_lift_pap).  So a hint goes
+through any number of levels: a function lifted out of a lifted function
+gets it from a parameter with a hint.  A parameter after the k, which a call
+of the function itself can change, never gets a hint.  So no call passes
+another expression in a place with a hint, the front end has no hint to
+drop, and no program can give a lifted function a wrong hint; the rows of
+WasmJitSem show the cases around it (letPap, letSwap, laterA).
+
+At a force, jc_let_force puts f in imm of the block if n is the arity of f,
+and adds the arity to the depth of the force, because JI_CALL_JIT pushes
+the spine without a check.  The force of a let of a call of the function
+itself uses the helper: the code does not have the node of the function as
+a constant.  No force in the game's prediction needs it.  A function that
+does not exist as compiled code when the lifted function is compiled (one
+that the back end declines, or one that is compiled later and is still a
+forwarding stub) gives no hint.
 
 The node in the slot can be different at the force from the node that the
 let made:
@@ -4588,9 +4611,10 @@ let made:
   * It is under evaluation.  This target has no blackhole, so it is still an
     application: of f, or of the function of a later tail call.
   * For the look-through, the function field of the node is the partial
-    application: the node of the other let, or the argument.  It can also
-    be different from what the front end saw, for the same reasons.  The
-    front end does not examine each call of a lifted function either.
+    application: the node of the other let, or the argument.  That node can
+    also be different at run time from the application that its let made,
+    for the same reasons, although each call passes the same binding (see
+    the condition of the hint above).
 So the force examines the node again, immediately before the call
 (jc_x_force_let).  From the node, the arity of f times: the node must be a
 pointer to a cell (bit 1 is 0), and the function field of the cell must be a

@@ -523,6 +523,32 @@ letPap n =
       t2 = p 7
   in  if n > 1000 then 0 else t1 * t1 + t2 * t2
 
+-- A worker whose own parameter f is a partial application of letStep in the
+-- first iterations and another function after them.  Only a free variable of
+-- a lifted function, which each call passes unchanged, can have a hint, so f
+-- has none, and the helper evaluates each force of t.
+letSwap :: Int -> Int
+letSwap n = go (letStep n) 6 0
+  where
+    go f i acc =
+      let t = f i
+      in  if i <= 0 then acc else acc `seq` go (if i == 3 then letOther else f) (i - 1) (acc + t * t)
+letOther :: Int -> Int
+letOther i = if i <= 0 then 1 else letOther (i - 1) + 2
+
+-- The partial application is of laterA, which the compilation of laterA
+-- compiles after laterB (as evenSum and oddSum): in laterB it is still a
+-- forwarding stub.  So the functions that the front end lifts out of laterB
+-- get no hint, and the helper evaluates each force.
+laterA :: Int -> Int -> Int
+laterA k n = if n <= 0 then k else laterB k n + 1
+laterB :: Int -> Int -> Int
+laterB k n =
+  let p = laterA (k + 1)
+      t1 = p (n - 1)
+      t2 = p (n - 2)
+  in  if n > 1000 then 0 else (t1 * t1 + t2 * t2) `rem` 1000
+
 checkDecl :: IO (IO ())
 checkDecl = do
   a <- primArrAlloc 8 (0 :: Int)
@@ -623,6 +649,8 @@ main = do
     , checkLetFirst
     , checkLetRaise
     , check "letPap" letPap [4, 2000]
+    , check "letSwap" letSwap [4]
+    , check2 "laterA" laterA [(1, 6)]
     , checkDecl
     , check2 "ccall" ccall [(3, 4), (1, 1)]
     , check "ccallF" ccallF [0.5]
