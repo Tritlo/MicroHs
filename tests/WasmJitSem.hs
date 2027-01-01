@@ -22,6 +22,7 @@ import Primitives(primDoubleFromInt, primDoubleFromWord, primDoubleFromInt64, pr
                   IOArray, primArrAlloc, primArrRead, primArrWrite,
                   primIntSubR, primWordSubR, primInt64SubR, primWord64SubR)
 import System.IO.Unsafe(unsafePerformIO)
+import System.RTS(Stats(..), getStats)
 
 foreign import javascript unsafe "$1()" callJS :: JSVal -> IO ()
 foreign import ccall unsafe "math.h sqrt" c_sqrt :: Double -> Double
@@ -289,10 +290,82 @@ specNest x y =
       c = b > x
   in  if y > 100 then 0 else if c then b else a
 
--- Tail calls of compiled code (Note [Tail calls of compiled code] in
--- jit_wasm.c): a loop of self tail calls, long enough to use up the slice.
+-- A loop of self tail calls (Note [Self loops on WebAssembly] in jit.c).
 sumLoop :: Int -> Int -> Int
 sumLoop acc n = if n == 0 then acc else acc `seq` sumLoop (acc + n) (n - 1)
+
+-- The loop allocates no spine after its first iteration: the compiled sumLoop
+-- allocates 2 cells in each iteration, the values of its two arguments.  Only
+-- the compiled loop is measured, so the line starts with a space, which keeps
+-- it out of the comparison with WasmJitSem.ref; testwasmjitsem finds it in the
+-- output.  (Under +RTS -jgc the count is larger: an allocation slow path
+-- counts the rest of the run of free cells that the stress leaves unused.)
+checkLoopCells :: IO (IO ())
+checkLoopCells = do
+  let g = compile sumLoop
+  _ <- return $! sumLoop 0 10
+  return $ do
+    s0 <- getStats
+    _ <- return $! g 0 100000
+    s1 <- getStats
+    let per = (fromIntegral (cellsAllocated s1 - cellsAllocated s0) :: Double) / 100000
+    putStrLn $ " sumLoop cells per iteration: " ++ show (round per :: Int)
+
+-- A self loop that allocates in each iteration, a cons and a Double.  Under
+-- +RTS -jgc each allocation collects, so the spine that the loop changes in
+-- place is a root at each collection, and its cells keep the arguments.
+loopAlloc :: Int -> Double -> [Double] -> Double
+loopAlloc n acc xs = acc `seq` if n == 0 then acc + sum xs else loopAlloc (n - 1) (acc + 0.5) (acc : xs)
+
+-- An exception in the middle of a self loop, caught, and the same thunk
+-- evaluated again: the second evaluation must raise the same exception, as a
+-- redex that is the application of the loop to its last arguments does, not
+-- find a blackhole (<<loop>>).  loopDiv raises in its own code (a division by
+-- 0); loopErr raises in the evaluator, which evaluates a thunk that the loop
+-- forces.  Then a new call runs to its end.
+loopDiv :: Int -> Int -> Int
+loopDiv n acc = acc `seq` if n == 0 then acc else let d = quot 100 (n - 7) in d `seq` loopDiv (n - 1) (acc + d)
+loopErr :: Int -> Int -> Int
+loopErr n acc = acc `seq` if n == 0 then acc else let y = if n == 7 then error "seven" else n in y `seq` loopErr (n - 1) (acc + y)
+checkLoopThrow :: String -> (Int -> Int -> Int) -> IO (IO ())
+checkLoopThrow name f = do
+  let run h = do
+        let t = h 20 0
+        a <- tryShow t
+        b <- tryShow t
+        c <- tryShow (h 5 0)
+        return (unwords [a, b, c])
+  r <- run f
+  let g = compile f
+  return $ do
+    c <- run g
+    putStrLn $ name ++ ": " ++ r ++ (if c == r then "" else "  compiled: " ++ c)
+
+-- A self loop that leaves through the evaluator every 10th iteration: the
+-- tail call of the function k is not a call of the loop, so the redex goes
+-- back to the evaluator, and k enters the loop again with a new spine.  Its
+-- accumulator is a thunk in the iterations before each exit.
+loopHop :: (Int -> Int -> Int) -> Int -> Int -> Int
+loopHop k n acc =
+  if n == 0 then acc
+  else if rem n 10 == 0 then acc `seq` k (n - 1) (acc + n)
+  else loopHop k (n - 1) (acc + n)
+checkLoopHop :: IO (IO ())
+checkLoopHop = do
+  let run h = let k n a = h k n a in mapM (tryShow . k 95) [0, 1000]
+  r <- run loopHop
+  let g = compile loopHop
+  return $ do
+    c <- run g
+    putStrLn $ "loopHop: " ++ unwords r ++ (if c == r then "" else "  compiled: " ++ unwords c)
+
+-- Tail calls between two compiled functions (Note [Tail calls of compiled
+-- code] in jit_wasm.c): ping calls pong with a return_call of its f, and
+-- under +RTS -jgc the collection before each call comes first.
+ping :: Int -> Int -> Int
+ping n acc = if n == 0 then acc else acc `seq` pong (n - 1) (acc + 1)
+pong :: Int -> Int -> Int
+pong n acc = if n == 0 then acc else acc `seq` ping (n - 1) (acc + 2)
 
 -- A direct call of compiled code (Note [Direct calls of compiled code] in
 -- jit_wasm.c), deeper than the depth guard, where the helper takes over.
@@ -411,6 +484,12 @@ main = do
     , check2 "probe nest" specNest [(undefined, 200), (1, 2), (3, 0.5)]
     , check2Lazy "probe nest lazy" specNest [(1, 2), (3, 0.5), (1, 200)]
     , check2 "sumLoop" sumLoop [(0, 100000), (5, 0)]
+    , checkLoopCells
+    , check2 "loopAlloc" (\ n a -> loopAlloc n a []) [(1000, 0), (10, 1)]
+    , checkLoopThrow "loopDiv" loopDiv
+    , checkLoopThrow "loopErr" loopErr
+    , checkLoopHop
+    , check2 "pingPong" ping [(1000, 0), (7, 3)]
     , check "sumRec" sumRec [10, 3000]
     , check "evenSum" evenSum [0, 10, 20]
     , checkThrows

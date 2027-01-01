@@ -1503,7 +1503,10 @@ static const char *const jc_hname[] = {
   B(TAIL_JIT)                   /* push a-1 spine cells (in one block, or linked if l3), R0 := D_JIT imm, slice check -> l1, jump to code */ \
   B(PUSH_SPINE)                 /* push a-1 contiguous spine cells from R0, R0 := prim imm (if b) else T3 */ \
   B(SELF_TAIL_CALL)             /* a tail call of the function itself: */ \
-  B(MOVE_ARGS)                  /*   move the a new arguments, which are on top of b entries, to the parameters */
+  B(MOVE_ARGS)                  /*   move the a new arguments, which are on top of b entries, to the parameters */ \
+  /* A loop of the function itself on WebAssembly, see Note [Self loops on WebAssembly]. */ \
+  B(SPINE_OWN_TEST)             /* jump to l1 if the spine on the stack is the loop's own */ \
+  B(SPINE_UPDATE)               /* store the a new arguments, on top of b entries, in the spine; loop, or l1 */
 
 enum jc_bop {
 #define B(name) JB_##name,
@@ -1552,6 +1555,7 @@ static struct {
   int             self_slot;    /* the slot with the function, counted from the first slot */
   int             self_var;     /* the variable of the function itself, without a self loop, or JC_NOVAR */
   int             self_arity;
+  int             self_entry_lbl; /* the start of a self loop on WebAssembly, or -1 */
   int             max_push;     /* the most entries pushed below the stack pointer at entry */
   int             depth_base;   /* entries below the entry stack pointer = depth + depth_base */
   int             yield_lbl;    /* shared L_evala_yield stub for TAIL_JIT, or -1 */
@@ -3168,6 +3172,119 @@ jc_tail_compact2(int arity, int depth, struct jc_env *env, int ck, struct jc_exp
 
 enum jc_tail_kind { JTK_TOP, JTK_CON, JTK_JIT, JTK_UNWIND, JTK_SELF };
 
+/* Note [Self loops on WebAssembly]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A tail call of the function itself with all its arguments (JTK_SELF) is a
+jump back to the start of the function, before JB_PUSH_SELF_ENTRY, with the
+new spine on the stack and the function in R0.  The locals of the module
+keep the state, so the call does not write the state to eng, does not load
+it again, and does not check the entry again.
+
+The spine of the first entry is not the loop's own: its inner cells can be
+shared, for example by a partial application that another expression also
+uses.  So the first tail call builds a new spine, as any tail call does,
+makes the redex its outermost cell (JB_OVERWRITE_REDEX), and sets JR_LR.
+Each later tail call finds JR_LR set (JB_SPINE_OWN_TEST) and stores the new
+arguments in the cells of that spine (JB_SPINE_UPDATE).  So only the first
+iteration allocates the spine, and each iteration after it allocates only
+what its arguments need.  JR_LR is free on WebAssembly (it is the return
+address of the native back ends); a local of a new frame is 0.
+
+The redex is always the application of the function to the arguments of the
+last iteration.  Their value is the value of the redex, as for the first
+arguments.  So an exception, or a collection, that finds the loop in the
+middle finds a correct redex: an evaluation of it after a caught exception
+starts again from those arguments.  The native self loop blackholes the
+redex and repairs it with the frame chain at an unwind
+(jit_restore_self_loops); this target has no frame chain.  The redex also
+does not keep the arguments of an earlier iteration alive, as the
+interpreter, which overwrites the redex at each step, does not.
+
+The stores of one iteration are one step.  jc_self_loop_own computes each
+new argument as a node and pushes it (jc_to_r0, JB_PUSH) before
+JB_SPINE_UPDATE.  Those computations can call a helper, take an allocation
+slow path, or raise, and while they run the spine holds the arguments of
+the iteration before.  The expansion of JB_SPINE_UPDATE has only loads,
+stores, and register operations until the last store: no call, no
+allocation, no division.  The first iteration is the same: jc_tail_app
+builds all the cells, on its fast or its slow path, before the two stores
+of JB_OVERWRITE_REDEX.  So no exception and no collection can find the
+arguments of two iterations in the spine, and no test can force that case.
+
+Only the redex and the stack entries of the loop's frame point to the cells
+of its own spine:
+  * The body never gets a cell of the spine as a value.  A parameter is the
+    argument in a cell (JN_PARAM), the function is its node (slot 0), and
+    an application such as a partial application of the function gets new
+    cells (jc_fast_app).
+  * The collector does not move a cell, and it changes none of these cells:
+    their head is the D_JIT node, which no rule of gc_reduce matches, and
+    an indirection that it removes is in an argument, which then points to
+    the same value.
+  * A new evaluation of the function (a direct call, or the evaluator) is a
+    new frame, where JR_LR is 0, so its first tail call builds its own new
+    spine and never changes this one.
+  * An evaluation of the same redex from inside the body is an evaluation
+    of a thunk that needs its own value, which does not end.
+  * A nested evaluation through the helper pushes its spine above the
+    frame's entries and pops it.  An exit through the evaluator (a tail
+    call of another function) makes the redex that application and ends
+    the frame, and its cells are garbage; the next entry has JR_LR 0
+    (loopHop).  After a caught exception the frame is gone; an evaluation
+    of the redex again starts a new frame on those cells with JR_LR 0,
+    which reads them but builds a new spine (loopDiv, loopErr).
+
+An iteration keeps what a tail call of compiled code keeps, and skips what
+the entry of a function does:
+  * The slice: each iteration subtracts one reduction from JR_SLICE
+    (JB_TAIL_JIT, JB_SPINE_UPDATE) and leaves to the evaluator (JH_YIELD)
+    when it is used up, as the return_call did.  JR_SLICE is a local, which
+    eng gets before each helper call, raise, and exit, so the evaluator and
+    an exception find the count of all the iterations before.
+  * The count of calls of compiled code: a tail call of the function itself
+    did not count (only the D_JIT case, jit_wasm_eval, and a direct call
+    do), and an iteration does not count either.
+  * The depth of nested calls: a tail call does not change it, and an
+    iteration does not either.
+  * JB_CHECK_STACK and JB_CHECK_ARITY: the jump goes back after them.  The
+    stack then holds the spine only, as at the entry, so the room that the
+    entry checked holds, and the spine has the same number of cells.
+So a loop of any length in one callback ends its slice as the tail calls
+did, and an exception in iteration n leaves in eng the slice of n
+iterations, the depth of the caller, and the calls that the frame made.
+
+JB_SPINE_OWN_TEST is a compare of a local with 0 and a branch in each
+iteration, with no memory operation.  JR_LR is a local of the frame and
+not state of the evaluator: no helper reads or changes it, and a call does
+not change the locals of the caller, so it is not written to eng or loaded
+from eng around a call.
+
+A stub of the native back end never takes the branch of JB_SPINE_OWN_TEST,
+which is empty there (the dump build has both forms of the same blocks). */
+
+/* The tail call of the function itself in a self loop on WebAssembly, when
+ * the spine on the stack is the loop's own: the new arguments go into the
+ * cells of the spine.  See Note [Self loops on WebAssembly]. */
+static void
+jc_self_loop_own(int arity, int depth, struct jc_env *env, struct jc_exp *e, int n)
+{
+  int lown = jc_fresh_lbl();
+  jc_emit(JB_SPINE_OWN_TEST)->l1 = lown;
+  JC_STUB({
+      jc_emit_l(JB_LABEL, lown);
+      struct jc_exp **as = jc_args(e, n, 0);
+      /* Build all the new arguments on the stack, then store them. */
+      for (int i = 0; i < n; i++) {
+        jc_to_r0(arity, depth + i, env, as[i]);
+        jc_emit_r(JB_PUSH, JR_R0);
+      }
+      jc_note_depth(depth + n);
+      struct jc_block *su = jc_emit_a(JB_SPINE_UPDATE, n);
+      su->b = depth;
+      su->l1 = jc_yield_lbl();
+    });
+}
+
 /* The tail call of compiled code at the end of jc_tail_app: of jit_fn
  * (JTK_JIT), or of the function itself (JTK_SELF, the function in T3).
  * linked is true for the slow path, where the spine cells are not in one
@@ -3212,6 +3329,8 @@ jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e,
     jc_emit_a(JB_TAIL_JUMP, JH_TOP);
     return;
   }
+  if (tk == JTK_SELF && jc_cg.self_entry_lbl >= 0)
+    jc_self_loop_own(arity, depth, env, e, tail_n);
   int lslow = 0, ljoin = 0;
   if (k > 0) {
     lslow = jc_fresh_lbl();
@@ -5099,8 +5218,9 @@ jc_expand(struct jc_block *b)
       }
     }
     if (b->b) {
-      /* The function itself (JTK_SELF): a tail call of its own code on
-       * WebAssembly, and the evaluator elsewhere. */
+      /* The function itself (JTK_SELF): on WebAssembly a jump back to the
+       * start of the function in a self loop, else a tail call of its own
+       * code; the evaluator elsewhere. */
       I_MOV(JR_R0, JR_T3);
       if (!jc_wasm) {
         jc_x_jump(JH_TOP);
@@ -5111,6 +5231,12 @@ jc_expand(struct jc_block *b)
     }
     jc_i(JI_SUBSIW, JR_SLICE, JR_SLICE, 0, 1);
     I_BCOND(JC_LE, b->l1);
+    if (b->b && jc_cg.self_entry_lbl >= 0) {
+      /* The spine is now the loop's own, see Note [Self loops on WebAssembly]. */
+      jc_li(JR_LR, 1, "own spine");
+      I_B(jc_cg.self_entry_lbl);
+      break;
+    }
     jwd_count(JWC_TAIL_JIT);
     {
       struct jc_insn *ti = jc_insn(JI_JMP_ABS);
@@ -5133,6 +5259,32 @@ jc_expand(struct jc_block *b)
     else
       I_MOV(JR_R0, JR_T3);
     break;
+  case JB_SPINE_OWN_TEST:
+    /* See Note [Self loops on WebAssembly]. */
+    if (jc_wasm) {
+      I_CMPI(JR_LR, 0);
+      I_BCOND(JC_NE, b->l1);
+    }
+    break;
+  case JB_SPINE_UPDATE: {
+    /* The a new arguments are on top of the b slots, whose slot 0 is the
+     * function; the cells of the spine are above them, the redex last. */
+    if (!jc_wasm) {
+      jc_x_jump(JH_TOP);        /* not reached, see JB_SPINE_OWN_TEST */
+      break;
+    }
+    for (int i = 0; i < a; i++) {
+      I_LOAD(JR_T0, JR_STK, (b->b + a + i) * WORD);
+      I_LOAD(JR_T1, JR_STK, (a - 1 - i) * WORD);
+      I_STORE(JR_T1, JR_T0, ARG_OFF);
+    }
+    I_LOAD(JR_R0, JR_STK, (a + b->b - 1) * WORD);
+    I_ADDI(JR_STK, JR_STK, (a + b->b) * WORD);
+    jc_i(JI_SUBSIW, JR_SLICE, JR_SLICE, 0, 1);
+    I_BCOND(JC_LE, b->l1);
+    I_B(jc_cg.self_entry_lbl);
+    break;
+  }
   case JB_MOVE_ARGS: {
     /* The parameters of the loop are in slots 2.., and the new arguments on
      * top of the b slots. */
@@ -5349,7 +5501,7 @@ jc_pp_block(FILE *f, struct jc_block *b)
   }
   fprintf(f, "; ");
   switch (b->op) {
-  case JB_JUMP: case JB_SLICE_CHECK:
+  case JB_JUMP: case JB_SLICE_CHECK: case JB_SPINE_OWN_TEST:
     fprintf(f, "%s L%d", name, b->l1);
     break;
   case JB_BRANCH:
@@ -5490,6 +5642,7 @@ jc_pp_block(FILE *f, struct jc_block *b)
     fprintf(f, "PUSH_SPINE (n=%d)", b->a);
     break;
   case JB_SELF_LOOP_PROLOGUE: case JB_SLOW_BLOCK: case JB_TAKE_BLOCK: case JB_BUMP: case JB_DROP: case JB_MOVE_ARGS:
+  case JB_SPINE_UPDATE:
     fprintf(f, "%s %d", name, b->a);
     break;
   case JB_CCALL: {
@@ -6184,8 +6337,9 @@ jc_fun1(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, in
 {
   struct jc_exp *body;
   int arity = jc_peel_lams(expr, &body);
-  /* There is no self loop on WebAssembly: it needs a frame chain to repair an
-   * unwind (jit_restore_self_loops), see the protocol of jit_wasm.c. */
+  /* The native self loop is not used on WebAssembly: it needs a frame chain
+   * to repair an unwind (jit_restore_self_loops).  There the loop keeps the
+   * arguments in the spine, see Note [Self loops on WebAssembly]. */
   bool self_loop = !JC_WASM_BLOCKS && self != JC_NOVAR && arity > 0 && jc_has_tail_self_call(self, arity, body);
   struct jc_env *env = base_env;
 
@@ -6201,6 +6355,7 @@ jc_fun1(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, in
   jc_cg.self_loop = self_loop;
   jc_cg.self_var = self_loop || arity == 0 ? JC_NOVAR : self;
   jc_cg.self_arity = arity;
+  jc_cg.self_entry_lbl = -1;
   /* Version 1 of the WebAssembly JIT compiles no function of arity 0: a thunk
    * that overwrites itself is a write to the graph that a restart from the
    * root would repeat. */
@@ -6241,6 +6396,11 @@ jc_fun1(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, in
       env = jc_bind(env, params[i], JN_PARAM, i, false);
     if (self != JC_NOVAR)
       env = jc_bind(env, self, JN_DIRECT, 0, true);
+    if (JC_WASM_BLOCKS && self != JC_NOVAR && jc_has_tail_self_call(self, arity, body)) {
+      /* See Note [Self loops on WebAssembly]. */
+      jc_cg.self_entry_lbl = jc_fresh_lbl();
+      jc_emit_l(JB_LABEL, jc_cg.self_entry_lbl);
+    }
     jc_emit(JB_PUSH_SELF_ENTRY);
     jc_tail(0, arity, 1, env, body);
   }

@@ -64,6 +64,11 @@ probe div by zero unused: 1 <arithmetic overflow> 4
 probe nest: 0.0 4.0 4.0
 probe nest lazy: 6.25 4.5 0.0
 sumLoop: 705082704 5
+loopAlloc: 250250.0 38.5
+loopDiv: <divide by zero> <divide by zero> -144
+loopErr: <error: seven> <error: seven> 15
+loopHop: 4560 5560
+pingPong: 1500 13
 sumRec: 55 4501500
 evenSum: 0 1786 545640
 throwAt: 1500 caught
