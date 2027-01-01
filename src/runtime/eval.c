@@ -10950,6 +10950,19 @@ arity_virt(struct engine *eng, NODEPTR h)
  * one, and reads it again after the call.  evali does not call them: see
  * Note [What stays out of evali]. */
 
+/* Note [The compiler stays out of evalprimop]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+evalprimop holds the setjmp of catch (T_CATCHR), so its code is on the path
+of every throw.  With the legacy form of WebAssembly exceptions binaryen does
+not inline the functions that call setjmp; with the standard form it does,
+and T_COMPILE is the only caller of jit_compile_ex on this target.  Then
+evalprimop in the browser_jit binary grew from 68,100 to 80,912 bytes and
+from 24 to 44 locals, and a throw with its catch took about 17 microseconds
+more in Chromium (124 against 109).  So T_COMPILE calls jit_compile through a
+volatile pointer, which binaryen cannot inline, as evalprimop_p does for
+evali.  See also Note [What stays out of evali]. */
+static NODEPTR (* const volatile jit_compile_p)(struct engine *, NODEPTR, int) = jit_compile;
+
 /* Note [Roots of a nested evaluation]
    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Compiled code calls jit_wasm_eval with the operand in R0.  The operand can be
@@ -13604,7 +13617,11 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
         gc(eng);
       x = STKARG(1);
       if (JC_MAX_NODES < eng->num_free)
+#if WANT_JIT_WASM
+        x = jit_compile_p(eng, x, dbg);   /* see Note [The compiler stays out of evalprimop] */
+#else
         x = jit_compile(eng, x, dbg);
+#endif
 #if WANT_JIT_WASM
       /* A compilation that returns the original node compiled nothing (the
        * back end declined, or the loader rejected the module), and the
