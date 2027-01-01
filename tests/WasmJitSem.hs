@@ -722,16 +722,19 @@ unusedLocal k n0 = go n0 n0 0
 -- Strict constructor wrappers at a lazy let (Note [Strict constructor
 -- wrappers at a lazy let] in jit.c): the record with five strict fields of
 -- JitCompile, whose cells for each element the make target pins (a thunk in
--- place of the constructor takes more cells when it is forced), and a
--- 3-field and a 4-field strict constructor, the smallest wrappers that reach
--- the table (the extraction copies a wrapper of at most JC_INLINE application
--- nodes into its uses).  Each compiled function builds each type at a second
+-- place of the constructor takes more cells when it is forced), a 3-field
+-- and a 4-field strict constructor, the smallest wrappers that reach the
+-- table, and a 1-field and a 2-field one, whose wrappers the extraction
+-- copies into their uses (a wrapper of at most JC_INLINE application nodes),
+-- so that the let holds a chain of seq on values.  Each compiled function builds each type at a second
 -- site too, so that its wrapper is a definition of the request, and each let
 -- variable is used in two arguments of the tail call, so that the let stays
 -- in the body of the loop with arguments that the loop has evaluated.
 data R5 = R5 !Int !Int !Int !Int !Int | R5n
 data R3 = R3 !Int !Int !Int | R3n
 data R4 = R4 !Int !Int !Int !Int | R4n
+data R1 = R1 !Int | R1n
+data R2 = R2 !Int !Int | R2n
 r5Sum :: [R5] -> Int
 r5Sum xs = sum [case p of { R5 a b c d e -> a + b + c + d + e; R5n -> 0 } | p <- xs]
 r5Loop :: Int -> Int -> R5 -> [R5] -> [R5]
@@ -750,6 +753,14 @@ r34Loop n c0 d0 cs ds = n `seq` (if n == 0
            c = R3 n m n
            d = R4 n m n m
        in r34Loop (n - 1) c d (c : cs) (d : ds))
+r12Loop :: Int -> R1 -> R2 -> [R1] -> [R2] -> Int
+r12Loop n a0 b0 as bs = n `seq` (if n == 0
+  then sum [case a of { R1 v -> v; R1n -> 0 } | a <- a0 : as]
+       + sum [case b of { R2 u v -> u * 10 + v; R2n -> 0 } | b <- b0 : bs]
+  else let m = n * 2
+           a = R1 m
+           b = R2 n m
+       in r12Loop (n - 1) a b (a : as) (b : bs))
 checkR5Cells :: IO (IO ())
 checkR5Cells = do
   let g = compile (\ n -> r5Sum (r5Loop n 0 R5n []))
@@ -894,6 +905,7 @@ main = do
     , check "r5Loop" (\ n -> r5Sum (r5Loop n 0 R5n [])) [0, 10]
     , checkR5Cells
     , check "r34Loop" (\ n -> r34Loop n R3n R4n [] []) [0, 4]
+    , check "r12Loop" (\ n -> r12Loop n R1n R2n [] []) [0, 4]
     , check2 "laterA" laterA [(1, 6)]
     , checkDecl
     , check2 "ccall" ccall [(3, 4), (1, 1)]

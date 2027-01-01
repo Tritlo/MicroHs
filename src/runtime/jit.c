@@ -8066,69 +8066,70 @@ jc_beta_con(struct jc_con_wrap *ws, int nws, struct jc_exp *e, bool strict_ctx)
 
 /* Note [Strict constructor wrappers at a lazy let]
    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-MicroHs gives a constructor with strict fields a wrapper function,
-\p0 .. p(k-1) -> seq p_i (... (C a0 .. a(n-1))).  jc_match_con_wrap finds
-the wrappers among the definitions of a request: each field is a parameter,
-in at most one field, or a literal or a constructor.  jc_beta_con puts the
-body of a wrapper in place of a call with all its arguments in a strict
-context.  jc_lazy_con does the same for a lazy let, let x = w e0 .. e(k-1)
-in b, when the argument of each parameter in the seq chain of w is a value
-at the let: jc_is_whnf, or a variable that jc_is_evaluated gives (a
-reference, JN_REF, never counts).  It takes every shape that
-jc_match_con_wrap takes.
+MicroHs gives a constructor with strict fields a wrapper,
+\p0 .. p(k-1) -> seq p_i (... (C a0 .. a(n-1))).  A lazy let whose right
+side is a call of such a wrapper, or a copy of its body, builds the
+constructor at once when no evaluation is left to do.  jc_lazy_con gives
+the new right side in two steps:
 
-The let then gets C f0 .. f(n-1) in place of the call.  A field gets the
-argument of its parameter, or it keeps its literal or constructor.  The
-argument of a parameter that w does not force goes into its field as it is,
-a thunk or a value, as w stores it.  The argument of a parameter that is in
-no field is dropped, because w does not use it.  The let builds the
-constructor, and the code knows that x is evaluated.
+  1. A call of a wrapper of the table with all its arguments becomes the
+     body of the wrapper, with the arguments in place of the parameters, as
+     jc_beta_con does in a strict context.  jc_match_con_wrap makes the
+     table from the definitions of the request: each field is a parameter,
+     in at most one field, or a literal or a constructor.
+  2. A chain of seq on values that ends in a constructor application with
+     all its fields becomes that application.  A value is jc_is_whnf, or a
+     variable that jc_is_evaluated gives; a reference (JN_REF) never counts.
 
-Why the meaning is the same: w forces only the parameters of its chain.
-Their arguments are values, so the forces do nothing, and no evaluation can
-fail or not end.  Then w builds C from the same nodes, so the fields are the
-same, and the strict fields hold values.  x is one node in both forms, so
-the sharing is the same.  The work of the thunk was the call of w only, so
-nothing is evaluated earlier or twice.  The let allocates the n cells of the
-constructor in place of the k cells of the spine of the thunk, and w does not
-allocate the constructor later, when the thunk is forced.
+If a seq of the chain is on something that is not a value, or the chain
+ends in something that is not such an application, the let builds its
+thunk as before.  Else the let builds the constructor, and the code knows
+that x is evaluated.  After step 1 the argument of a parameter that the
+wrapper does not force is in its field as it is, a thunk or a value, as the
+wrapper stores it, and the argument of a parameter that is in no field is
+dropped.
 
-Reach: the wrappers among the definitions of the request, as for
-jc_beta_con.  A wrapper is a definition only if the request uses it at two
-sites or more and it has more than JC_INLINE application nodes (jc_prog);
-else the extraction copies its body into each use, a chain of seq that this
-rule does not take.  So a wrapper of one or two fields never reaches the
-table.  A wrapper that an earlier request compiled is a reference to its
-compiled node, and it is not in the table either.  jc_compile owns jc_wraps and
-jc_nwraps for one request.  It sets them to 0 in its first lines, because a
-jc_fail in an earlier request leaves by a longjmp and does not clear them. */
+Why the meaning is the same: a seq on a value does nothing, so no
+evaluation can fail or not end, and the constructor gets the same nodes as
+the forced thunk would give it, so the strict fields hold values.  x is one
+node in both forms, so the sharing is the same, and nothing is evaluated
+earlier or twice.  The let allocates the constructor in place of the thunk,
+and no force of the thunk allocates the constructor later.
+
+Reach: step 1 takes the wrappers among the definitions of the request, as
+jc_beta_con does.  A wrapper is a definition only if the request uses it at
+two sites or more and it has more than JC_INLINE application nodes
+(jc_prog); else the extraction copies its body into each use, and step 2
+alone takes that copy.  A wrapper that an earlier request compiled is a
+reference to its compiled node, and it is not in the table.  In a function
+that the lifting makes of an argument or a field, the variables are
+parameters, not known values, so step 2 does not take a let there.
+jc_compile owns jc_wraps and jc_nwraps for one request.  It sets them right
+after jc_match_con_wrap, with no condition, before it compiles anything, and
+jc_tail, which reads them through jc_lazy_con, is reached only from
+jc_compile; so every read finds the table of its own request.  jc_compile
+also sets them to 0 in its first lines, because a jc_fail in an earlier
+request leaves by a longjmp and does not clear them. */
 
 static struct jc_con_wrap *jc_wraps;  /* the wrappers of the request, see the Note above */
 static int jc_nwraps;
 
-/* The constructor that the lazy let of e builds in place of its thunk, or 0.
- * See Note [Strict constructor wrappers at a lazy let]. */
+/* The constructor application that the lazy let of e builds in place of its
+ * thunk, or 0.  See Note [Strict constructor wrappers at a lazy let]. */
 static struct jc_exp *
 jc_lazy_con(struct jc_env *env, struct jc_exp *e)
 {
+  bool changed = false;
   int n;
   struct jc_exp *h = jc_head(e, &n);
-  if (h->kind != JE_VAR)
-    return 0;
-  struct jc_env *hv = jc_lookup(env, h->var);
-  if (!hv || hv->kind != JN_REF)
-    return 0;
-  for (int wi = 0; wi < jc_nwraps; wi++) {
+  struct jc_env *hv = h->kind == JE_VAR ? jc_lookup(env, h->var) : 0;
+  for (int wi = 0; hv && hv->kind == JN_REF && wi < jc_nwraps; wi++) {
     struct jc_con_wrap *w = &jc_wraps[wi];
     if (w->var != h->var || w->arity != n)
       continue;
+    /* Step 1: the body of the wrapper. */
     struct jc_exp **args = jc_args(e, n, 0);
-    for (int i = 0; i < w->nseqs; i++) {
-      struct jc_exp *a = args[w->seq_idx[i]];
-      if (!jc_is_whnf(a) && !(a->kind == JE_VAR && jc_is_evaluated(env, a->var)))
-        return 0;
-    }
-    struct jc_exp *res = jc_leaf(w->con);
+    e = jc_leaf(w->con);
     for (int j = 0; j < w->cn; j++) {
       struct jc_exp *f = w->cargs[j];
       if (f->kind == JE_VAR)
@@ -8137,11 +8138,24 @@ jc_lazy_con(struct jc_env *env, struct jc_exp *e)
             f = args[m];
             break;
           }
-      res = jc_app(res, f);
+      e = jc_app(e, f);
     }
-    return res;
+    for (int i = w->nseqs; i-- > 0; )
+      e = jc_app(jc_app(jc_leaf(mk_TAG(T_SEQ)), args[w->seq_idx[i]]), e);
+    changed = true;
+    break;
   }
-  return 0;
+  /* Step 2: a chain of seq on values that ends in a constructor application. */
+  enum node_tag op;
+  struct jc_exp *a, *b, **cargs;
+  int k, cn;
+  while (jc_prim2(e, &op, &a, &b) && op == T_SEQ) {
+    if (!jc_is_whnf(a) && !(a->kind == JE_VAR && jc_is_evaluated(env, a->var)))
+      return 0;
+    e = b;
+    changed = true;
+  }
+  return changed && jc_is_con_app(e, &k, &cn, &cargs) ? e : 0;
 }
 
 /* Compile the code that jx_extract has extracted.  Returns the compiled

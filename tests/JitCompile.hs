@@ -623,16 +623,38 @@ plLoop n s q acc = n `seq` s `seq` (if n == 0 then q : PL s 0 0 0 0 : acc else
       p = PL n a n (n `quot` 0) (a `quot` 0)
   in plLoop (n - 1) (s + a) p (p : acc))
 
+-- A 1-field and a 2-field strict constructor: the extraction copies their
+-- wrappers into their uses, so the let holds a chain of seq on values that
+-- ends in the constructor (step 2 of the Note alone).  In qBad the chain is on
+-- an argument that raises and is not a value, so the let keeps its thunk: the
+-- length of the list does not raise, a case on an element does.
+data Q1 = Q1 !Int | Q1n
+data Q2 = Q2 !Int !Int | Q2n
+
+qLoop :: Int -> Q1 -> Q2 -> [Q1] -> [Q2] -> Int
+qLoop n a0 b0 as bs = n `seq` (if n == 0
+  then sum [case a of { Q1 v -> v; Q1n -> 0 } | a <- a0 : as] + sum [case b of { Q2 u v -> u * 10 + v; Q2n -> 0 } | b <- b0 : bs]
+  else let m = n * 2
+           a = Q1 m
+           b = Q2 n m
+       in qLoop (n - 1) a b (a : as) (b : bs))
+
+qBad :: Int -> [Q1]
+qBad n = n `seq` (let z = n `quot` 0
+                      a = Q1 z
+                  in [a, a, Q1 z])
+
 raised :: Either SomeException a -> Bool
-raised = either (const True) (const False)
+raised (Left _) = True
+raised (Right _) = False
 
 testLazyCon :: IO ()
 testLazyCon = do
-  _ <- evaluate (p5Sum (p5Loop 2 0 P5n []) + rvSum (rvLoop 2 0 Rvn []) + plSum (plLoop 2 0 PLn []))
+  _ <- evaluate (p5Sum (p5Loop 2 0 P5n []) + rvSum (rvLoop 2 0 Rvn []) + plSum (plLoop 2 0 PLn []) + qLoop 2 Q1n Q2n [] [])
   let cLoop = compile (\ n -> p5Sum (p5Loop n 0 P5n []))
       cBad = compile p5Bad
       cRef = compile p5Ref
-      cPart = compile (\ n -> p5Sum (p5Part n))
+      cPart = compile (p5Sum . p5Part)
       cRv = compile (\ n -> rvSum (rvLoop n 0 Rvn []))
       cPl = compile (\ n -> plSum (plLoop n 0 PLn []))
   print (cLoop 10, p5Sum (p5Loop 10 0 P5n []), cPart 3, cRv 4, rvSum (rvLoop 4 0 Rvn []), cPl 5)
@@ -640,6 +662,11 @@ testLazyCon = do
   r1 <- try (evaluate (p5Sum (cBad 3)))
   r2 <- try (evaluate (p5Sum (cRef 3)))
   print (raised r1, raised r2)
+  let cQ = compile (\ n -> qLoop n Q1n Q2n [] [])
+      cQBad = compile qBad
+  print (cQ 4, qLoop 4 Q1n Q2n [] [])
+  r3 <- try (evaluate (case head (cQBad 3) of { Q1 v -> v; Q1n -> 0 }))
+  print (length (cQBad 3), raised r3)
 
 -- Comparisons in tail position that return a Bool: Int, Word, Int64, Word64,
 -- Double with NaN and infinities, and a literal on either side.  The seq

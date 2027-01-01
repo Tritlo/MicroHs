@@ -110,6 +110,8 @@ Left divide by zero
 (854,854,48,338351,338351,74)
 (3,3)
 (True,True)
+(154,154)
+(3,True)
 (True,True,True,True)
 ((64,64,0),(0,0,64),(7,0,32),(31,32,1))
 (True,25,True,36,True,52)
