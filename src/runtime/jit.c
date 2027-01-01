@@ -4502,7 +4502,12 @@ jc_expand(struct jc_block *b)
     if (b->a)
       I_LOAD(JR_R1, JR_R0, ARG_OFF);
     I_LOAD(JR_R0, JR_R1, (int)offsetof(struct jit_desc, jd_refs));
-    if (b->a) {
+    if (b->a && jc_wasm) {
+      /* The evaluator goes on with the function, which can be the graph of
+       * a declined function (Note [Declines per function]). */
+      jwd_count(JWC_FORWARD);
+      jc_i(JI_BR, JR_R0, 0, 0, 0);
+    } else if (b->a) {
       I_LOAD(JR_R1, JR_R0, ARG_OFF);
       I_LOAD(JR_R2, JR_R1, (int)offsetof(struct jit_desc, jd_code));
       jwd_count(JWC_FORWARD);
@@ -6081,11 +6086,67 @@ jc_list(FILE *f, struct jc_block *blocks)
     ja_list_pool(f);
 }
 
+static NODEPTR jc_fun1(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int name);
+
+/* Note [Declines per function]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+On the WebAssembly target a function that cannot be compiled, because
+version 1 leaves it out (arity 0, an array or ByteString write) or because
+jit_wasm.c declines it, stays its original graph: jc_fun gives orig in
+place of the D_JIT node, and the rest of the compilation goes on.  The other
+functions refer to the graph, and the evaluator runs it.  A forwarding stub
+of it forwards to the graph (JB_FORWARD on this target does not look into
+the node it forwards to).  jit_wasm_declined counts these functions for the
+statistics of the runtime.  Natively a failure fails the whole compilation,
+as before. */
+#if WANT_JIT_WASM
+static counter_t jc_num_declined;       /* the functions kept as their graph */
+static const char *jc_last_decline;     /* the reason of the last one */
+
+/* The number of functions that the WebAssembly back end declined, and the
+ * reason of the last one in *why (if why is not NULL), for the statistics
+ * of eval.c. */
+counter_t jit_wasm_declined(const char **why);
+counter_t
+jit_wasm_declined(const char **why)
+{
+  if (why)
+    *why = jc_last_decline;
+  return jc_num_declined;
+}
+#endif
+
+/* Compile the function expr: see jc_fun1, and Note [Declines per function]. */
+static NODEPTR
+jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int name)
+{
+#if WANT_JIT_WASM
+  jmp_buf saved;
+  memcpy(saved, jc_failed, sizeof saved);
+  if (MHS_SETJMP(jc_failed) != 0) {
+    memcpy(jc_failed, saved, sizeof saved);
+    if (is_NIL(orig))
+      jc_fail(jc_why);
+    jc_num_declined++;
+    jc_last_decline = jc_why;
+    if (jc_debug)
+      fprintf(stderr, "JIT: declined %s: %s\n", name != JC_NOVAR ? jc_varname(name) : "", jc_why);
+    jc_why = 0;
+    return orig;
+  }
+  NODEPTR fn = jc_fun1(base_env, self, expr, orig, name);
+  memcpy(jc_failed, saved, sizeof saved);
+  return fn;
+#else
+  return jc_fun1(base_env, self, expr, orig, name);
+#endif
+}
+
 /* Compile the function expr, which has no case, let, or lambda that is not
  * in tail position.  self is its name for itself, if it has one, and name
  * its name for the listing. */
 static NODEPTR
-jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int name)
+jc_fun1(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int name)
 {
   struct jc_exp *body;
   int arity = jc_peel_lams(expr, &body);

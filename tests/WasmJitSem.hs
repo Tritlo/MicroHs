@@ -18,7 +18,8 @@ import Primitives(primDoubleFromInt, primDoubleFromWord, primDoubleFromInt64, pr
                   primFloatFromInt, primFloatFromWord, primFloatToInt, primFloatToDouble, primDoubleToFloat,
                   primInt64ToInt, primWord64ToWord, primWordToWord64, primWordToFloatRaw, primWordFromFloatRaw,
                   primDoubleTrunc, primDoubleFloor, primDoubleCeil, primDoubleRint,
-                  primFloatTrunc, primFloatFloor, primFloatCeil, primFloatRint, primRnfNoErr)
+                  primFloatTrunc, primFloatFloor, primFloatCeil, primFloatRint, primRnfNoErr,
+                  IOArray, primArrAlloc, primArrRead, primArrWrite)
 import System.IO.Unsafe(unsafePerformIO)
 
 foreign import javascript unsafe "$1()" callJS :: JSVal -> IO ()
@@ -276,6 +277,22 @@ checkThrows = do
     c <- run g
     putStrLn $ "throwAt: " ++ r ++ (if c == r then "" else "  compiled: " ++ c)
 
+-- A compilation where one function is declined, the local loop with an array
+-- write, which stays its graph, and the other runs compiled (Note [Declines
+-- per function] in jit.c).
+declOne :: IOArray Int -> Int -> Int
+declOne a n = unsafePerformIO (fill n >> primArrRead a n) + n
+  where fill k = if k < 0 then return () else primArrWrite a k (k * k) >> fill (k - 1)
+checkDecl :: IO (IO ())
+checkDecl = do
+  a <- primArrAlloc 8 (0 :: Int)
+  b <- primArrAlloc 8 (0 :: Int)
+  r <- tryShow (declOne a 5)
+  let g = compile declOne
+  return $ do
+    c <- tryShow (g b 5)
+    putStrLn $ "declOne: " ++ r ++ (if c == r then "" else "  compiled: " ++ c)
+
 main :: IO ()
 main = do
   let nan = 0 / 0 :: Double
@@ -341,6 +358,7 @@ main = do
     , check "evenSum" evenSum [0, 10, 20]
     , checkThrows
     , check "sumRec after throws" sumRec [10, 500]
+    , checkDecl
     , check2 "ccall" ccall [(3, 4), (1, 1)]
     , check "ccallF" ccallF [0.5]
     , check "ccallI" ccallI [-7, minBound]
