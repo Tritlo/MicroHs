@@ -2589,11 +2589,13 @@ its original graph.
 
 The table: the loader gets a free slot from the runtime (addFunction; the
 table grows when necessary, -sALLOW_TABLE_GROWTH), and it writes f only into
-that slot.  The D_JIT descriptor owns the slot (jd_code).  On wasm32 a C
-function pointer is an index of the table, so the evaluator calls jd_code as
-a C function.  When the collector frees the descriptor, jit_code_free gives
-the slot back (removeFunction), and a later module can get it.  The slots of
-the helpers and of the C functions do not change while the runtime runs.
+that slot.  Without -sALLOW_TABLE_GROWTH the runtime links, but the first
+module is rejected ("WebAssembly.Table.grow(): failed to grow table by 1").
+The D_JIT descriptor owns the slot (jd_code).  On wasm32 a C function
+pointer is an index of the table, so the evaluator calls jd_code as a C
+function.  When the collector frees the descriptor, jit_code_free gives the
+slot back (removeFunction), and a later module can get it.  The slots of the
+helpers and of the C functions do not change while the runtime runs.
 
 The loader compiles synchronously.  Chromium permits a synchronous compile
 on the main thread up to 8 MB; a module is much smaller. */
