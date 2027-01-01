@@ -575,6 +575,29 @@ laterB k n =
       t2 = p (n - 2)
   in  if n > 1000 then 0 else (t1 * t1 + t2 * t2) `rem` 1000
 
+-- A case on the result of a known compiled function is a direct call
+-- (JB_EVAL with JI_CALL_JIT, Note [Direct calls of compiled code] in
+-- jit_wasm.c).  The callee returns a Bool, a constructor without fields of
+-- a type with three constructors, a constructor with fields (the helper
+-- continues after the call), or it raises.
+isBigR :: Int -> Int -> Bool
+isBigR n k = if k <= 0 then n > 10 else isBigR (n + 1) (k - 1)
+caseBool :: Int -> Int
+caseBool n = case isBigR n 3 of { True -> 1; False -> 2 }
+data Tri = TA | TB | TC
+triOf :: Int -> Int -> Tri
+triOf n k = if k <= 0 then (if n < 0 then TA else if n == 0 then TB else TC) else triOf n (k - 1)
+caseTri :: Int -> Int
+caseTri n = case triOf n 2 of { TA -> 10; TB -> 20; TC -> 30 }
+findPos :: Int -> Int -> Maybe Int
+findPos n k = if k <= 0 then (if n > 0 then Just n else Nothing) else findPos (n - 1) (k - 1)
+caseJust :: Int -> Int
+caseJust n = case findPos n 2 of { Just y -> y * 2; Nothing -> -1 }
+isBigE :: Int -> Int -> Bool
+isBigE n k = if k <= 0 then (if n == 7 then error "seven" else n > 10) else isBigE (n + 1) (k - 1)
+caseErr :: Int -> Int
+caseErr n = case isBigE n 2 of { True -> 1; False -> 2 }
+
 checkDecl :: IO (IO ())
 checkDecl = do
   a <- primArrAlloc 8 (0 :: Int)
@@ -685,6 +708,10 @@ main = do
     , checkLetRaise
     , check "letPap" letPap [4, 2000]
     , check "letSwap" letSwap [4]
+    , check "caseBool" caseBool [5, 8, 20]
+    , check "caseTri" caseTri [-3, 0, 5]
+    , check "caseJust" caseJust [1, 3, 9]
+    , check "caseErr" caseErr [4, 5, 20]
     , check2 "laterA" laterA [(1, 6)]
     , checkDecl
     , check2 "ccall" ccall [(3, 4), (1, 1)]

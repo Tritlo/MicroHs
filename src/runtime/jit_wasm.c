@@ -119,17 +119,25 @@ counts the reduction, and calls the f of the function directly, with the
 stack pointer before the spine as base.  The pushes have no stack check of
 their own: the front end adds the arity to the depth of the site
 (jc_note_depth in jc_direct_callee and jc_let_force), so the check at the
-entry of the function (JB_CHECK_STACK) covers them.  It keeps the rules of the D_JIT
-case: below the depth guard (jit_depth, JIT_WASM_MAX_DEPTH) and with the
-slice not used up, else it calls the helper; compiled code runs only inside
-a callback; and the front end emits it only with all the arguments.  The
-application is new, or it is the thunk of a lazy let, which the code
-examines first (see Note [Direct calls at the force of a lazy let] in
-jit.c).  It increments jit_depth and num_jit_calls, and decrements
-jit_depth after the call.  If the function returns a value node (a data
-tag of D_INT to D_WEAK, or a compact constructor) with nothing left on the
-stack, that is the value.  Otherwise the evaluation goes on in the helper,
-from the root of what is on the stack above base, as jit_wasm_eval does.
+entry of the function (JB_CHECK_STACK) covers them.  It keeps the rules of
+the D_JIT case: below the depth guard (jit_depth, JIT_WASM_MAX_DEPTH) and
+with the slice not used up, else it calls the helper; compiled code runs
+only inside a callback; and the front end emits it only with all the
+arguments.  The
+application is new (at JB_EVAL_UNBOX, or at JB_EVAL of a case scrutinee), or
+it is the thunk of a lazy let, which the code examines first (see Note
+[Direct calls at the force of a lazy let] in jit.c).  It increments
+jit_depth and num_jit_calls, and decrements jit_depth after the call.
+
+After the call the stack comes first: if the stack pointer is not the base,
+something is left on the stack, and the code takes the root above the base,
+resets the stack pointer, and goes to the helper.  Only then the value test
+runs, so it runs with nothing left on the stack.  A value node is the value:
+a data tag of D_INT to D_WEAK, a compact constructor, or a virtual
+constructor, which then has no fields (the compare of its tag decides only
+the kind of node; the test of the stack before it decides that no field is
+on the stack).  Otherwise the evaluation goes on in the helper, from the
+root of what is on the stack above base, as jit_wasm_eval does.
 Only the registers of the evaluator and R0 live across a nested evaluation,
 so the temporaries are free here.
 
@@ -1021,15 +1029,25 @@ ja_insn(const struct jc_insn *x, int j, int *dp)
     SETR(JR_STK);
     C(W_BR); jb_u32(&jw.code, 1);
     C(W_END);
-    /* A value node is the value: a data node (bit 0 of its tag) of D_INT to
-     * D_WEAK, or a compact constructor (above D_JIT).  An application (a
-     * pointer in its tag), an indirection, and anything else go to the
-     * helper, as in jit_wasm_eval. */
+    /* A value node is the value: a virtual constructor (a constructor
+     * without fields), a data node (bit 0 of its tag) of D_INT to D_WEAK, or
+     * a compact constructor (above D_JIT).  An application (a pointer in its
+     * tag), an indirection, and anything else go to the helper, as in
+     * jit_wasm_eval. */
     GETR(JR_R0);
     C(W_I32_WRAP_I64);
     I32(2);
     C(W_I32_AND);
-    C(W_BR_IF); jb_u32(&jw.code, 0);
+    C(W_IF); C(WT_VOID);
+    GETR(JR_R0);
+    C(W_I32_WRAP_I64);
+    I32((1 << (PTR_TAG_BITS + PTR_TAG_TAG_BITS)) - 1);
+    C(W_I32_AND);
+    I32(MK_TAG(V_CONSTR));
+    C(0x46);                    /* i32.eq */
+    C(W_BR_IF); jb_u32(&jw.code, 2);    /* done */
+    C(W_BR); jb_u32(&jw.code, 1);       /* slow */
+    C(W_END);
     ja_load(JR_T2, JR_R0, 0, JC_PTR_SIZE);
     GETR(JR_T2);
     C(W_I32_WRAP_I64);

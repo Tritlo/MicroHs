@@ -91,6 +91,10 @@ letFirst: 20 0 19 0
 letRaise: <error: seven> <error: seven> 9 8
 letPap: 986 0
 letSwap: 1304
+caseBool: 2 1 1
+caseTri: 10 20 30
+caseJust: -1 2 14
+caseErr: 2 <error: seven> 1
 laterA: 873
 declOne: 30
 ccall: 5.927295218001612 2.199611725770543

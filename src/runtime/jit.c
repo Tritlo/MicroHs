@@ -3697,7 +3697,8 @@ jc_wrap_lets(struct jc_exp *lets, struct jc_exp *body)
 }
 
 /* On WebAssembly, if e is an application of a compiled function with all its
- * arguments, mark the evaluation k of it, at depth k->a, as a direct call:
+ * arguments, mark the evaluation k of it (JB_EVAL_UNBOX, or JB_EVAL of a case
+ * scrutinee), at depth k->a, as a direct call:
  * l3 is 1 for the function itself, 2 for the compiled function imm, and l2
  * the number of arguments, which JI_CALL_JIT pushes without a check.  See
  * Note [Direct calls of compiled code] in jit_wasm.c. */
@@ -3890,6 +3891,7 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
           k = jc_emit(JB_EVAL);
           k->a = depth;
           k->b = jc_cg.cpush;
+          jc_direct_callee(env, e->a, k);
         }
       }
     }
@@ -4593,6 +4595,20 @@ jc_x_whnf_check(int lslow, int ldone)
   I_BCOND(JC_LS, ldone);
 }
 
+/* On WebAssembly, the direct call that jc_direct_callee marked in b: R0 is the
+ * application, and l2 the number of its arguments.  See Note [Direct calls of
+ * compiled code] in jit_wasm.c. */
+static void
+jc_x_direct_call(const struct jc_block *b)
+{
+  struct jc_insn *ci = jc_insn(JI_CALL_JIT);
+  ci->a = (uint8_t)b->l2;
+  ci->imm = b->l3 == 1 ? -2 : -1;
+  if (b->l3 == 2)
+    ci->imm64 = (uint64_t)(uintptr_t)JIT((NODEPTR){ .node_bits = (tag_t)b->imm })->jd_code;
+  ci->cmt = b->l3 == 1 ? "self" : "jit_code";
+}
+
 /* Note [Direct calls at the force of a lazy let]
    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 On WebAssembly, the force of a lazy let (JB_EVAL_UNBOX_DIRECT, JB_SEQ_DIRECT)
@@ -4741,11 +4757,14 @@ jc_expand(struct jc_block *b)
       jc_x_jump(a);
     }
     break;
-  case JB_EVAL: {
-    int r_insn = jc_ninsns;
-    jc_x_jit_evala(r_insn, b->a, b->b, 0);
+  case JB_EVAL:
+    if (jc_wasm && b->l3) {
+      jc_x_direct_call(b);
+    } else {
+      int r_insn = jc_ninsns;
+      jc_x_jit_evala(r_insn, b->a, b->b, 0);
+    }
     break;
-  }
   case JB_EVAL_CONSTR: {
     int lloop = jc_fresh_lbl();
     int lpush = jc_fresh_lbl();
@@ -5065,12 +5084,7 @@ jc_expand(struct jc_block *b)
   }
   case JB_EVAL_UNBOX: {
     if (jc_wasm && b->l3) {
-      struct jc_insn *ci = jc_insn(JI_CALL_JIT);
-      ci->a = (uint8_t)b->l2;
-      ci->imm = b->l3 == 1 ? -2 : -1;
-      if (b->l3 == 2)
-        ci->imm64 = (uint64_t)(uintptr_t)JIT((NODEPTR){ .node_bits = (tag_t)b->imm })->jd_code;
-      ci->cmt = b->l3 == 1 ? "self" : "jit_code";
+      jc_x_direct_call(b);
     } else {
       int r_insn = jc_ninsns;
       jc_x_jit_evala(r_insn, b->a, b->b, 0);
