@@ -153,7 +153,17 @@ enum jc_cond {
   JC_NUMCOND
 };
 
-/* a, b, c, and d are registers, imm an immediate, an offset, or a label. */
+/* a, b, c, and d are registers, imm an immediate, an offset, or a label.
+ * imm2 of a load or store is the width of what it accesses, in bytes and
+ * negative for a load that sign extends, as imm of JI_LOADM: the size of a
+ * NODEPTR, or of a pointer-sized word of the runtime, or jc_vwidth of the
+ * payload of a value node.  imm2 of an integer operation (JI_ADD .. JI_SARI,
+ * JI_MOVW) or a conversion (JI_SCVTF, JI_UCVTF, JI_FCVTZS) that computes with
+ * an Int (or a Word or a Char) is the size of an Int, see jc_iwidth, else 0
+ * for the whole register.  A machine with an Int that is smaller than a
+ * register keeps it sign extended, as jc_literal makes it; then the
+ * comparisons and the signed division and remainder need no width, and have
+ * none.  The backends of the 64-bit machines do not need the widths. */
 enum jc_iop {
   JI_LABEL,                     /* the label imm is here */
   JI_LI,                        /* a := imm64 */
@@ -161,7 +171,8 @@ enum jc_iop {
   JI_BCOND,                     /* jump to the label imm if the condition a holds */
   JI_TBZW, JI_TBNZW,            /* jump to the label imm if bit imm2 of low 32 bits of a is 0/1 */
   JI_BR, JI_BLR, JI_RET,        /* jump to, call, the address in a; return */
-  JI_JMP_ABS, JI_CALL_ABS,      /* direct jump/call to absolute address imm64 (rel32 if in range) */
+  JI_JMP_ABS, JI_CALL_ABS,      /* direct jump/call to absolute address imm64 (rel32 if in range); */
+                                /*   imm is the runtime helper (JH_*), or -1 for compiled code */
   JI_MOV,                       /* a := b */
   JI_MOVW,                      /* a := the low 32 bits of b */
   JI_ADD, JI_SUB, JI_MUL, JI_SDIV, JI_UDIV, JI_SREM, JI_UREM, JI_AND, JI_OR, JI_XOR,
@@ -176,8 +187,8 @@ enum jc_iop {
   JI_CMNI,                      /* compare a and -imm */
   JI_CMPIW,                     /* compare the low 32 bits of a and imm */
   JI_SUBSIW,                    /* the low 32 bits: a := b - imm, and compare the result with 0 */
-  JI_LOAD, JI_LOADU,            /* a := [b + imm]; LOADU for a small negative offset */
-  JI_STORE,                     /* [b + imm] := a */
+  JI_LOAD, JI_LOADU,            /* a := [b + imm]; LOADU for a small negative offset; imm2 the width */
+  JI_STORE,                     /* [b + imm] := a; imm2 the width */
   JI_LOADM,                     /* a := *(width/signed)[b]; imm in {1,2,4,8,-1,-2,-4} */
   JI_STOREM,                    /* *(width)[b] := a; imm in {1,2,4,8} */
   JI_PUSH, JI_POP,              /* push a on, pop a off, the stack */
@@ -1360,19 +1371,19 @@ static const char *const jc_hname[] = {
   B(BUMP)                       /* the block, of a cells, is now used */ \
   /* Unboxed values, in R0 (or reg for IMM / UNBOX_EVALED_*). */ \
   B(IMM)                        /* reg := imm, of type ty */ \
-  B(UNBOX_EVALED_ARG)           /* reg := the unboxed value of parameter b, in slot a, which is evaluated */ \
+  B(UNBOX_EVALED_ARG)           /* reg := the unboxed value of parameter b, in slot a, which is evaluated, of type ty */ \
   B(EVAL_UNBOX_ARG)             /* ditto, fast-path if already value of type ty, else evaluate and update */ \
   B(UNBOX_EVALED_SLOT)          /* the same for a field */ \
   B(EVAL_UNBOX_SLOT) \
   B(UNBOX_EVALED_DIRECT)        /* reg := the unboxed value of slot a, which is evaluated */ \
   B(EVAL_UNBOX_DIRECT)          /* ditto, fast-path if already value of type ty, else evaluate and update */ \
   B(EVAL_UNBOX_R0)              /* R0 := the unboxed value of R0 (fast-path if already value of type ty) */ \
-  B(EVAL_UNBOX)                 /* R0 := the unboxed value of R0, after evaluating it */ \
+  B(EVAL_UNBOX)                 /* R0 := the unboxed value of R0, of type ty, after evaluating it */ \
   B(SAVE)                       /* save R0, the first operand (on C stack if reg == R0, else reg) */ \
   B(ARITH2_IMM)                 /* R0 := R0 op imm, for the primitive a */ \
   B(ARITH2)                     /* R0 := lhs op rhs, for the primitive a; division uses l1 l2 l3 */ \
   B(ARITH1)                     /* R0 := op R0, for the primitive a; JU_TO_INT uses l1 l2 */ \
-  B(TO_INT_SLOW)                /* cold stub for JU_TO_INT out-of-range/NaN/Inf; l1=ovf, l2=done */ \
+  B(TO_INT_SLOW)                /* cold stub for JU_TO_INT out-of-range/NaN/Inf; l1=ovf, l2=done, a=result type */ \
   B(CCALL)                      /* R0 := direct C call to ffi_entry imm; RNF abort stub at l1 */ \
   B(RNF_ABORT)                  /* cold stub: enter T_IO_PERFORMIO via L_jit_evala to trigger rnf_abort */ \
   B(ARR_READ)                   /* R0=ioarray*, reg/cstack=idx; (bounds-check -> l1 if WANT_BOUNDSCHECK); push array[idx] */ \
@@ -1797,21 +1808,25 @@ jc_direct_ffi(struct jc_env *env, struct jc_exp *e, const struct ffi_entry **out
 static void
 jc_bs_kind_info(int kind, int *shift, int *mem_imm, int *val_ty)
 {
-  _Static_assert(sizeof(value_t) == 8 && sizeof(void *) == 8 && sizeof(HsFunPtr) == 8,
-                 "JIT BS.read/BS.write assumes 64-bit words and pointers");
+  _Static_assert(sizeof(void *) == sizeof(value_t) && sizeof(HsFunPtr) == sizeof(value_t) &&
+                 (sizeof(value_t) == 4 || sizeof(value_t) == 8),
+                 "JIT BS.read/BS.write assumes 4- or 8-byte words and pointers of the same size");
+  /* A word or a pointer; an Int smaller than a register is sign extended. */
+  int wshift = sizeof(value_t) == 8 ? 3 : 2;
+  int wsize = (int)sizeof(value_t);
   switch (kind) {
   case BSK_WORD8:  *shift = 0; *mem_imm =  1; *val_ty = JT_INT;    break;
   case BSK_WORD16: *shift = 1; *mem_imm =  2; *val_ty = JT_INT;    break;
-  case BSK_WORD32: *shift = 2; *mem_imm =  4; *val_ty = JT_INT;    break;
+  case BSK_WORD32: *shift = 2; *mem_imm = wsize == 4 ? -4 : 4; *val_ty = JT_INT; break;
   case BSK_INT8:   *shift = 0; *mem_imm = -1; *val_ty = JT_INT;    break;
   case BSK_INT16:  *shift = 1; *mem_imm = -2; *val_ty = JT_INT;    break;
   case BSK_INT32:  *shift = 2; *mem_imm = -4; *val_ty = JT_INT;    break;
-  case BSK_WORD:   *shift = 3; *mem_imm =  8; *val_ty = JT_INT;    break;
+  case BSK_WORD:   *shift = wshift; *mem_imm = wsize == 8 ? 8 : -wsize; *val_ty = JT_INT; break;
   case BSK_INT64:  *shift = 3; *mem_imm =  8; *val_ty = JT_INT64;  break;
   case BSK_FLT32:  *shift = 2; *mem_imm =  4; *val_ty = JT_FLT;    break;
   case BSK_DBL:    *shift = 3; *mem_imm =  8; *val_ty = JT_DBL;    break;
-  case BSK_PTR:    *shift = 3; *mem_imm =  8; *val_ty = JT_PTR;    break;
-  case BSK_FUNPTR: *shift = 3; *mem_imm =  8; *val_ty = JT_FUNPTR; break;
+  case BSK_PTR:    *shift = wshift; *mem_imm = wsize; *val_ty = JT_PTR;    break;
+  case BSK_FUNPTR: *shift = wshift; *mem_imm = wsize; *val_ty = JT_FUNPTR; break;
   default:         *shift = 3; *mem_imm =  8; *val_ty = JT_INT;    break;
   }
 }
@@ -2641,9 +2656,9 @@ jc_flip_cond(uint8_t c)
   }
 }
 
-/* Unbox a simple leaf (literal or already-evaluated variable) into reg (JR_R0 or JR_T0). */
+/* Unbox a simple leaf (literal or already-evaluated variable of type ty) into reg (JR_R0 or JR_T0). */
 static void
-jc_unboxed_leaf(int depth, struct jc_env *env, struct jc_exp *e, int reg)
+jc_unboxed_leaf(int depth, struct jc_env *env, struct jc_exp *e, int reg, int ty)
 {
   if (e->kind == JE_LIT) {
     struct jc_block *k = jc_emit_r(JB_IMM, reg);
@@ -2665,6 +2680,7 @@ jc_unboxed_leaf(int depth, struct jc_env *env, struct jc_exp *e, int reg)
   struct jc_block *k = jc_emit_r(ops[v->kind], reg);
   k->a = v->kind == JN_PARAM ? depth + v->ix : depth - 1 - v->ix;
   k->b = v->ix;
+  k->ty = (uint8_t)ty;
   k->var = e->var;
   if (v->kind != JN_DIRECT)
     k->l1 = jc_fresh_lbl();
@@ -2724,14 +2740,14 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
     return jc_unboxed_sd(arity, depth, env, b, ty, save_depth);
   }
   if (e->kind == JE_LIT) {
-    jc_unboxed_leaf(depth, env, e, JR_R0);
+    jc_unboxed_leaf(depth, env, e, JR_R0, ty);
     return env;
   }
   if (e->kind == JE_VAR) {
     struct jc_env *v = jc_lookup(env, e->var);
     if (v && v->kind != JN_REF) {
       if (v->ev) {
-        jc_unboxed_leaf(depth, env, e, JR_R0);
+        jc_unboxed_leaf(depth, env, e, JR_R0, ty);
         return env;
       }
       static const int ops[3] = {
@@ -2750,6 +2766,7 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
     }
     jc_to_r0(arity, depth, env, e);
     k = jc_emit(JB_EVAL_UNBOX);
+    k->ty = (uint8_t)ty;
     k->a = depth;
     k->b = jc_cg.cpush;
     return env;
@@ -2767,7 +2784,7 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
         k->imm = a->bits;
         return env;
       }
-      jc_unboxed_leaf(depth, env, a, JR_T0);
+      jc_unboxed_leaf(depth, env, a, JR_T0, ty0);
       jc_emit_arith2(depth, op, p, 0, JR_T0, b);
       return env;
     }
@@ -2779,7 +2796,7 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
       return env;
     }
     if (jc_is_simple_rhs(env, b)) {
-      jc_unboxed_leaf(depth, env, b, JR_T0);
+      jc_unboxed_leaf(depth, env, b, JR_T0, ty1);
       jc_emit_arith2(depth, op, p, 1, JR_R0, b);
       return env;
     }
@@ -2810,6 +2827,7 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
       jc_stub_l(JB_LABEL, lslow);
       struct jc_block *sb = jc_emit_to(&jc_cg.stubs, JB_TO_INT_SLOW);
       sb->ty = p.ty2;
+      sb->a = p.ty;
       sb->l1 = lovf;
       sb->l2 = ldone;
       jc_stub_l(JB_LABEL, lovf);
@@ -2853,6 +2871,7 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
   }
   jc_to_r0(arity, depth, env, e);
   k = jc_emit(JB_EVAL_UNBOX);
+  k->ty = (uint8_t)ty;
   k->a = depth;
   k->b = jc_cg.cpush;
   return env;
@@ -3216,6 +3235,7 @@ jc_emit_pio_read(int arity, int depth, struct jc_env *env, struct jc_exp *e,
         jc_to_r0(arity, depth, env, e);
         if (mode == JPR_UNBOX) {
           struct jc_block *eb = jc_emit(JB_EVAL_UNBOX);
+          eb->ty = (uint8_t)ty;
           eb->a = depth;
           eb->b = jc_cg.cpush;
         }
@@ -3264,7 +3284,7 @@ jc_emit_cmp(int arity, int depth, struct jc_env *env, enum node_tag op, struct j
   if (b->kind == JE_LIT && p.ty != JT_DBL && p.ty != JT_FLT && jc_is_addimm(b->bits)) {
     jc_emit(JB_CMP_IMM)->imm = b->bits;
   } else if (jc_is_simple_rhs(env, b)) {
-    jc_unboxed_leaf(depth, env, b, JR_T0);
+    jc_unboxed_leaf(depth, env, b, JR_T0, p.ty);
     k = jc_emit(JB_CMP);
     k->ty = p.ty;
     k->b = 1;
@@ -3947,7 +3967,7 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
   }
 
   case JE_LIT:
-    jc_unboxed_leaf(depth, env, e, JR_R0);
+    jc_unboxed_leaf(depth, env, e, JR_R0, e->ty);
     k = jc_emit_a(JB_RETURN_VALUE, depth + arity);
     k->ty = e->ty;
     jc_emit_a(JB_TAIL_JUMP, JH_RET);
@@ -4059,13 +4079,16 @@ jc_li(int r, uint64_t v, const char *cmt)
 #define I_ADDI(rd, rn, imm)  jc_i(JI_ADDI, (rd), (rn), 0, (imm))
 #define I_CMP(rn, rm)        jc_i(JI_CMP, (rn), (rm), 0, 0)
 #define I_CMPI(rn, imm)      jc_i(JI_CMPI, (rn), 0, 0, (imm))
-#define I_LOAD(rt, rn, off)  jc_i(JI_LOAD, (rt), (rn), 0, (off))
-#define I_STORE(rt, rn, off) jc_i(JI_STORE, (rt), (rn), 0, (off))
+#define I_LOAD(rt, rn, off)  jc_i2imm(JI_LOAD, (rt), (rn), (off), WORD)
+#define I_STORE(rt, rn, off) jc_i2imm(JI_STORE, (rt), (rn), (off), WORD)
+#define I_LOADV(rt, rn, off, ty)  jc_i2imm(JI_LOAD, (rt), (rn), (off), jc_vwidth(ty))
+#define I_STOREV(rt, rn, off, ty) jc_i2imm(JI_STORE, (rt), (rn), (off), jc_vwidth(ty) < 0 ? -jc_vwidth(ty) : jc_vwidth(ty))
 #define I_PUSH(rt)           jc_i(JI_PUSH, (rt), 0, 0, 0)
 #define I_POP(rt)            jc_i(JI_POP, (rt), 0, 0, 0)
 #define I_CPUSH(rt)          jc_i(JI_CPUSH, (rt), 0, 0, 0)
 #define I_CPOP(rt)           jc_i(JI_CPOP, (rt), 0, 0, 0)
 #define WORD                 ((int)sizeof(NODEPTR))     /* a stack entry */
+#define WORD_SHIFT           (WORD == 8 ? 3 : 2)         /* log2(WORD) */
 #define CELL                 ((int)NODE_SIZE)
 #define ARG_OFF              ((int)offsetof(struct node, uarg))
 
@@ -4074,6 +4097,7 @@ static void
 jc_x_call(int h)
 {
   struct jc_insn *i = jc_insn(JI_CALL_ABS);
+  i->imm = h;
   i->imm64 = (uint64_t)(uintptr_t)evala_jit_helpers[h];
   i->cmt = jc_hname[h];
 }
@@ -4098,6 +4122,7 @@ static void
 jc_x_jump(int h)
 {
   struct jc_insn *i = jc_insn(JI_JMP_ABS);
+  i->imm = h;
   i->imm64 = (uint64_t)(uintptr_t)evala_jit_helpers[h];
   i->cmt = jc_hname[h];
 }
@@ -4113,6 +4138,36 @@ jc_x_alloc1(struct jc_block *b)
   I_LABEL(b->l2);
 }
 
+/* The width of the payload of a value node of type ty, for imm2 of a load or
+ * store: an Int, which is sign extended, a pointer, or 8 bytes (a Float is in
+ * the low half). */
+static int
+jc_vwidth(int ty)
+{
+  switch (ty) {
+  case JT_INT:
+    return sizeof(value_t) == 8 ? 8 : -(int)sizeof(value_t);
+  case JT_PTR: case JT_ARR: case JT_FORPTR: case JT_FUNPTR:
+    return (int)sizeof(void *);
+  default:
+    return 8;
+  }
+}
+
+/* The width of an integer operation on values of type ty, for imm2. */
+static int
+jc_iwidth(int ty)
+{
+  return ty == JT_INT ? (int)sizeof(value_t) : 0;
+}
+
+/* Set imm2 of the last instruction, its width. */
+static void
+jc_width(int w)
+{
+  jc_insns[jc_ninsns - 1].imm2 = w;
+}
+
 /* Store the unboxed value in R0, of type ty, as a value node at off(rb).
  * An Int has its tag in a register, the others use T2. */
 static void
@@ -4125,7 +4180,7 @@ jc_x_store_value(int ty, int rb, int off)
     jc_li(JR_T2, MK_DATA_TAG(jc_tytag[ty]), names[ty]);
     I_STORE(JR_T2, rb, off);
   }
-  I_STORE(JR_R0, rb, off + ARG_OFF);
+  I_STOREV(JR_R0, rb, off + ARG_OFF, ty);
 }
 
 /* Overwrite the redex at stk[redex_off] with AP(T_RAISE, rts_exn_int(exn)).
@@ -4433,7 +4488,7 @@ jc_expand(struct jc_block *b)
     I_LOAD(b->reg, b->reg, ARG_OFF);
     I_LABEL(b->l1);
     I_LOAD(JR_T1, b->reg, 0);
-    I_LOAD(b->reg, b->reg, ARG_OFF);
+    I_LOADV(b->reg, b->reg, ARG_OFF, ty);   /* the payload, or the node of an indirection */
     I_CMP(JR_T1, JR_DIND);
     I_BCOND(JC_EQ, b->l1);
     break;
@@ -4457,12 +4512,12 @@ jc_expand(struct jc_block *b)
     I_STORE(JR_R0, JR_T1, ARG_OFF);
     I_LABEL(ldone);
     if (!b->l1)
-      I_LOAD(JR_R0, JR_R0, ARG_OFF);
+      I_LOADV(JR_R0, JR_R0, ARG_OFF, ty);
     break;
   }
   case JB_UNBOX_EVALED_DIRECT:
     I_LOAD(b->reg, JR_STK, a * WORD);
-    I_LOAD(b->reg, b->reg, ARG_OFF);
+    I_LOADV(b->reg, b->reg, ARG_OFF, ty);
     break;
   case JB_TEST_VALUE:
     I_LOAD(JR_T0, JR_STK, a * WORD);
@@ -4493,7 +4548,7 @@ jc_expand(struct jc_block *b)
     I_STORE(JR_R0, JR_STK, a * WORD);
     I_LABEL(ldone);
     if (!b->l1)
-      I_LOAD(JR_R0, JR_R0, ARG_OFF);
+      I_LOADV(JR_R0, JR_R0, ARG_OFF, ty);
     break;
   }
   case JB_EVAL_UNBOX_R0: {
@@ -4510,13 +4565,13 @@ jc_expand(struct jc_block *b)
     int r_insn = jc_ninsns;
     jc_x_jit_evala(r_insn, b->a, b->b, 0);
     I_LABEL(ldone);
-    I_LOAD(JR_R0, JR_R0, ARG_OFF);
+    I_LOADV(JR_R0, JR_R0, ARG_OFF, ty);
     break;
   }
   case JB_EVAL_UNBOX: {
     int r_insn = jc_ninsns;
     jc_x_jit_evala(r_insn, b->a, b->b, 0);
-    I_LOAD(JR_R0, JR_R0, ARG_OFF);
+    I_LOADV(JR_R0, JR_R0, ARG_OFF, ty);
     break;
   }
   case JB_SAVE:
@@ -4535,6 +4590,7 @@ jc_expand(struct jc_block *b)
         I_ADDI(JR_R0, JR_R0, (int)b->imm);
       else
         jc_i(JI_SUBI, JR_R0, JR_R0, 0, (int)((uint64_t)0 - b->imm));
+      jc_width(jc_iwidth(ty));
       break;
     case JI_SUB:
       if (b->imm == 0)
@@ -4543,13 +4599,16 @@ jc_expand(struct jc_block *b)
         jc_i(JI_SUBI, JR_R0, JR_R0, 0, (int)b->imm);
       else
         I_ADDI(JR_R0, JR_R0, (int)((uint64_t)0 - b->imm));
+      jc_width(jc_iwidth(ty));
       break;
     case JI_SHL:
     case JI_SHR:
     case JI_SAR: {
       int sh = (int)(b->imm & 63);
-      if (sh > 0)
+      if (sh > 0) {
         jc_i(p.code == JI_SHL ? JI_SHLI : p.code == JI_SHR ? JI_SHRI : JI_SARI, JR_R0, JR_R0, 0, sh);
+        jc_width(jc_iwidth(ty));
+      }
       break;
     }
     default:
@@ -4572,6 +4631,7 @@ jc_expand(struct jc_block *b)
     }
     if (p.cls == JP_ARITH2 && (ty == JT_INT || ty == JT_INT64)) {
       I_OP3(p.code, JR_R0, lhs, rhs);
+      jc_width(jc_iwidth(ty));
     } else if (p.cls == JP_ARITH2) {
       jc_if(JI_FMOVTO, ty, JF_0, lhs, 0);
       jc_if(JI_FMOVTO, ty, JF_1, rhs, 0);
@@ -4587,7 +4647,7 @@ jc_expand(struct jc_block *b)
         if (b->l2 >= 0) {
           jc_i(JI_CMNI, rhs, 0, 0, 1);
           I_BCOND(JC_NE, b->l3);
-          jc_li(JR_T1, (uint64_t)1 << 63, "minBound");
+          jc_li(JR_T1, ty == JT_INT ? (uint64_t)(int64_t)VALUE_MIN : (uint64_t)1 << 63, "minBound");
           I_CMP(lhs, JR_T1);
           I_BCOND(JC_EQ, b->l2);
           I_LABEL(b->l3);
@@ -4607,13 +4667,17 @@ jc_expand(struct jc_block *b)
         break;
       case JD_UQUOT:
         I_OP3(JI_UDIV, JR_R0, lhs, rhs);
+        jc_width(jc_iwidth(ty));
         break;
       default:
 #if defined(__x86_64__)
         I_OP3(JI_UREM, JR_R0, lhs, rhs);
+        jc_width(jc_iwidth(ty));
 #else
         I_OP3(JI_UDIV, JR_T1, lhs, rhs);
+        jc_width(jc_iwidth(ty));
         jc_i4(JI_MSUB, JR_R0, JR_T1, rhs, lhs);
+        jc_width(jc_iwidth(ty));
 #endif
         break;
       }
@@ -4625,6 +4689,7 @@ jc_expand(struct jc_block *b)
     switch (p.code) {
     case JU_INT:
       I_OP2(p.code2, JR_R0, JR_R0);
+      jc_width(jc_iwidth(jc_prim_arg_ty((enum node_tag)a, p, 0)));
       break;
     case JU_FP1:
       jc_if(JI_FMOVTO, ty, JF_0, JR_R0, 0);
@@ -4634,6 +4699,7 @@ jc_expand(struct jc_block *b)
     case JU_FROM_SIGNED:
     case JU_FROM_UNSIGNED:
       jc_if(p.code == JU_FROM_SIGNED ? JI_SCVTF : JI_UCVTF, ty, JF_0, JR_R0, 0);
+      jc_width(jc_iwidth(jc_prim_arg_ty((enum node_tag)a, p, 0)));
       jc_if(JI_FMOVFROM, ty, JR_R0, JF_0, 0);
       break;
     case JU_TO_INT: {
@@ -4644,6 +4710,7 @@ jc_expand(struct jc_block *b)
       I_CMPI(JR_T0, is_flt ? 190 : 1086);
       I_BCOND(JC_HS, b->l1);
       jc_if(JI_FCVTZS, p.ty2, JR_R0, JF_0, 0);
+      jc_width(jc_iwidth(p.ty));
       I_LABEL(b->l2);
       break;
     }
@@ -4654,6 +4721,7 @@ jc_expand(struct jc_block *b)
       break;
     case JU_FROM_FLT:
       I_OP2(JI_MOVW, JR_R0, JR_R0);
+      jc_width(jc_iwidth(p.ty));
       break;
     default:                    /* JU_CAST: no code */
       break;
@@ -4683,6 +4751,7 @@ jc_expand(struct jc_block *b)
     I_OP3(JI_SHL, JR_R0, JR_R0, JR_T0);
     I_OP3(JI_XOR, JR_R0, JR_R0, JR_T1);
     I_OP3(JI_SUB, JR_R0, JR_R0, JR_T1);
+    jc_width(jc_iwidth(a));
     I_B(b->l2);
     break;
   }
@@ -4727,7 +4796,7 @@ jc_expand(struct jc_block *b)
     I_CPOP(JR_T1);
     I_CMP(JR_STK, JR_T1);
     I_BCOND(JC_EQ, b->l1);
-    jc_i(JI_LOADU, JR_R0, JR_T1, 0, -WORD);
+    jc_i2imm(JI_LOADU, JR_R0, JR_T1, -WORD, WORD);
     I_LABEL(b->l1);
     I_MOV(JR_STK, JR_T1);
     I_STORE(JR_R0, JR_STK, a * WORD);
@@ -4853,6 +4922,7 @@ jc_expand(struct jc_block *b)
     I_BCOND(JC_LE, b->l1);
     {
       struct jc_insn *ti = jc_insn(JI_JMP_ABS);
+      ti->imm = -1;
       ti->imm64 = (uint64_t)(uintptr_t)JIT((NODEPTR){ .node_bits = (tag_t)b->imm })->jd_code;
       ti->cmt = "jit_code";
     }
@@ -4929,7 +4999,6 @@ jc_expand(struct jc_block *b)
     break;
   }
   case JB_ARR_READ: {
-    _Static_assert(sizeof(NODEPTR) == 8, "JB_ARR_READ assumes 8-byte NODEPTR");
     if (b->reg == JR_R0)
       I_CPOP(JR_T0);
     else
@@ -4939,14 +5008,13 @@ jc_expand(struct jc_block *b)
     I_CMP(JR_T0, JR_T1);
     I_BCOND(JC_HS, b->l1);
 #endif
-    jc_i(JI_SHLI, JR_T0, JR_T0, 0, 3);
+    jc_i(JI_SHLI, JR_T0, JR_T0, 0, WORD_SHIFT);
     I_OP3(JI_ADD, JR_T0, JR_T0, JR_R0);
     I_LOAD(JR_R0, JR_T0, (int)offsetof(struct ioarray, array));
     I_PUSH(JR_R0);
     break;
   }
   case JB_ARR_WRITE: {
-    _Static_assert(sizeof(NODEPTR) == 8, "JB_ARR_WRITE assumes 8-byte NODEPTR");
     if (b->reg == JR_R0)
       I_CPOP(JR_T0);
     else
@@ -4957,7 +5025,7 @@ jc_expand(struct jc_block *b)
     I_CMP(JR_T0, JR_T1);
     I_BCOND(JC_HS, b->l1);
 #endif
-    jc_i(JI_SHLI, JR_T0, JR_T0, 0, 3);
+    jc_i(JI_SHLI, JR_T0, JR_T0, 0, WORD_SHIFT);
     I_OP3(JI_ADD, JR_T0, JR_T0, JR_R0);
     I_STORE(JR_T2, JR_T0, (int)offsetof(struct ioarray, array));
     break;
@@ -5006,7 +5074,6 @@ jc_expand(struct jc_block *b)
     break;
   }
   case JB_PIO_ARR_READ: {
-    _Static_assert(sizeof(NODEPTR) == 8, "JB_PIO_ARR_READ assumes 8-byte NODEPTR");
     if (b->reg == JR_R0)
       I_CPOP(JR_T0);
     else
@@ -5017,7 +5084,7 @@ jc_expand(struct jc_block *b)
     I_CMP(JR_T0, JR_T1);
     I_BCOND(JC_HS, b->l1);
 #endif
-    jc_i(JI_SHLI, JR_T0, JR_T0, 0, 3);
+    jc_i(JI_SHLI, JR_T0, JR_T0, 0, WORD_SHIFT);
     I_OP3(JI_ADD, JR_T0, JR_T0, JR_R0);
     I_LOAD(JR_R0, JR_T0, (int)offsetof(struct ioarray, array));
     break;
@@ -7359,9 +7426,12 @@ jit_compile(struct engine *eng, NODEPTR f, int debug)
 #undef I_CMPI
 #undef I_LOAD
 #undef I_STORE
+#undef I_LOADV
+#undef I_STOREV
 #undef I_PUSH
 #undef I_CPUSH
 #undef I_CPOP
 #undef WORD
+#undef WORD_SHIFT
 #undef CELL
 #undef ARG_OFF
