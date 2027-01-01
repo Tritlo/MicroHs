@@ -19,7 +19,8 @@ import Primitives(primDoubleFromInt, primDoubleFromWord, primDoubleFromInt64, pr
                   primInt64ToInt, primWord64ToWord, primWordToWord64, primWordToFloatRaw, primWordFromFloatRaw,
                   primDoubleTrunc, primDoubleFloor, primDoubleCeil, primDoubleRint,
                   primFloatTrunc, primFloatFloor, primFloatCeil, primFloatRint, primRnfNoErr,
-                  IOArray, primArrAlloc, primArrRead, primArrWrite)
+                  IOArray, primArrAlloc, primArrRead, primArrWrite,
+                  primIntSubR, primWordSubR, primInt64SubR, primWord64SubR)
 import System.IO.Unsafe(unsafePerformIO)
 
 foreign import javascript unsafe "$1()" callJS :: JSVal -> IO ()
@@ -99,6 +100,19 @@ ibits :: Int -> Int -> Int
 ibits x y = (x .&. y) + 2 * (x .|. y) + 3 * xor x y
 i64arith :: Int64 -> Int64 -> Int64
 i64arith x y = (x + y) * 3 - (x .&. y)
+
+-- subtract x y is y - x (T_SUBR, T_USUBR, T_SUBR64, T_USUBR64).  In subLoop
+-- the argument of the self loop is a value, not a thunk.
+subR :: Int -> Int -> Int
+subR x y = 1 + primIntSubR x y
+subRW :: Word -> Word -> Word
+subRW x y = 1 + primWordSubR x y
+subR64 :: Int64 -> Int64 -> Int64
+subR64 x y = 1 + primInt64SubR x y
+subRW64 :: Word64 -> Word64 -> Word64
+subRW64 x y = 1 + primWord64SubR x y
+subLoop :: Int -> Int -> Int
+subLoop n acc = if n == 0 then acc else subLoop (primIntSubR 1 n) (acc + n)
 
 -- Division: the guards come first, and a remainder by -1 does not trap
 -- (JI_SDIV, JI_SREM, JI_UDIV, JI_UREM).
@@ -339,6 +353,11 @@ main = do
     , check "inot" inot [0, -1, maxBound]
     , check2 "ibits" ibits [(0x0f0f0f0f, 0x00ff00ff), (-1, 12345)]
     , check2 "i64arith" i64arith [(maxBound, 1), (4294967296, 3)]
+    , check2 "subR" subR [(3, 10), (minBound, 0), (1, minBound)]
+    , check2 "subRW" subRW [(3, 1), (0, maxBound)]
+    , check2 "subR64" subR64 [(3, 10), (minBound, 0)]
+    , check2 "subRW64" subRW64 [(3, 1)]
+    , check2 "subLoop" subLoop [(10, 0), (100, 5)]
     , check2 "iquot" iquot [(7, 2), (-7, 2), (7, 0), (minBound, -1), (minBound, 1)]
     , check2 "irem" irem [(7, 2), (-7, 2), (7, 0), (minBound, -1)]
     , check2 "wquot" wquot [(maxBound, 3), (7, 0)]

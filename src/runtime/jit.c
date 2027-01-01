@@ -463,15 +463,28 @@ jc_tag(struct jc_exp *e)
   return get_VIRT_TAG(e->node);
 }
 
-/* Is the expression op a b, for a primitive op? */
+/* Is the expression op a b, for a primitive op?  subtract a b is b - a, so it
+ * is given as (-) b a, and the operands are evaluated in that order.  Both
+ * are strict, so the order can only change which of two failing operands
+ * raises its exception. */
 static bool
 jc_prim2(struct jc_exp *e, enum node_tag *op, struct jc_exp **a, struct jc_exp **b)
 {
   if (e->kind != JE_APP || e->a->kind != JE_APP || e->a->a->kind != JE_PRIM)
     return false;
   *op = jc_tag(e->a->a);
-  *a = e->a->b;
-  *b = e->b;
+  switch (*op) {
+  case T_SUBR:    *op = T_SUB;    break;
+  case T_USUBR:   *op = T_USUB;   break;
+  case T_SUBR64:  *op = T_SUB64;  break;
+  case T_USUBR64: *op = T_USUB64; break;
+  default:
+    *a = e->a->b;
+    *b = e->b;
+    return true;
+  }
+  *a = e->b;
+  *b = e->a->b;
   return true;
 }
 
