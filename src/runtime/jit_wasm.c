@@ -71,9 +71,12 @@ call of compiled code (JB_TAIL_JIT), and a stub (JB_FORWARD).  The front
 end emits no native frame for a nested evaluation (JI_CSUB, JI_UNLINK_JF).  So a slice check
 before such an exit (JB_TAIL_JIT) is not needed: top counts a reduction.
 
-The nested evaluation (JH_JIT_EVALA) is jit_wasm_eval: evali, and then the
-unwinding of L_evala, which leaves the spine of a constructor with fields
-or of a partial application on the stack, and returns its head.  The code
+The nested evaluation (JH_JIT_EVALA) is jit_wasm_eval.  As L_evala does, it
+leaves the spine of a constructor with fields or of a partial application
+on the stack, and returns its head.  It calls compiled code directly.  A
+value, a partial application of compiled code, and a constructor with none
+or all of its arguments return without evali, except a saturated C_0_2 or
+C_1_2, which evali compacts.  Everything else goes to evali.  The code
 after it (JB_CASE_TAG, the fields of JB_ARM) needs that spine.
 
 An exception, or an rnf abort, unwinds the WebAssembly frames with longjmp

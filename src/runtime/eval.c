@@ -10996,9 +10996,13 @@ jit_gc_point(struct engine *eng)
  * result is such an application, as the D_JIT case of evali does.  So it
  * repeats the rules of that case: the scope (a callback), the depth guard,
  * the arity, the count of a reduction, and the counters.  A node that is
- * already a value, a constructor without fields, or a function returns at
- * once.  Everything else goes to evali, with the root of the spine, which is
- * the bottom entry of this frame. */
+ * already a value, a constructor without arguments, or a function returns at
+ * once.  So does a constructor with all its fields on the stack: compiled
+ * code that returns a constructor leaves its spine (JB_RETURN_CON), and evali
+ * would only push the same spine again and return its root.  A saturated
+ * C_0_2 or C_1_2 goes to evali, which compacts it.  Everything else goes to
+ * evali, with the root of the spine, which is the bottom entry of this
+ * frame. */
 static tag_t
 jit_wasm_eval(struct engine *eng, tag_t t)
 {
@@ -11028,8 +11032,14 @@ jit_wasm_eval(struct engine *eng, tag_t t)
     }
     bool spine = eng->stack_ptr != base;
     if (is_VIRT(n)) {
-      if (!spine && get_VIRT_TAG(n) == V_CONSTR)
-        return n.node_bits;     /* a constructor without fields */
+      if (get_VIRT_TAG(n) == V_CONSTR) {
+        if (!spine)
+          return n.node_bits;   /* a constructor without arguments */
+        int k, nn;
+        get_CON_info(n, &k, &nn);
+        if (STACK_ABOVE(base) == (stackptr_t)nn && !(nn == 2 && k <= 1))
+          return n.node_bits;   /* a constructor with all its fields */
+      }
       break;
     }
     NODEPTR f = FUN(n);
