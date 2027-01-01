@@ -1,0 +1,6 @@
+# 2 kept as their graph: array writes, which version 1 of the WebAssembly JIT
+# does not compile; the rest of each compilation is compiled.
+compiled 9
+declined 0
+kept 2
+rejected 0

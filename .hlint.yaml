@@ -81,6 +81,11 @@
 - ignore: {name: Redundant seq, within: [JitCompile]}
 - ignore: {name: Avoid lambda, within: [JitAuto]}
 - ignore: {name: Redundant id, within: [JitSeqDiv]}
+# JIT tests for WebAssembly: a function that is a lambda after some work, as in
+# JitAuto; a negate that tests JI_NEG; chains of if that are the compiled form.
+- ignore: {name: Avoid lambda, within: [JitWasmAuto]}
+- ignore: {name: "Use -", within: [WasmJitSem]}
+- ignore: {name: Use guards, within: [WasmJitSem]}
 - ignore: {name: Redundant bang pattern, within: [RecPatFields]}
 
 - arguments:

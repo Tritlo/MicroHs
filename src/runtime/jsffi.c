@@ -669,6 +669,9 @@ run_callback(struct engine *eng, char **msgp, int may_block)
   int saved_slice = eng->glob_slice;
   NODEPTR *saved_sp = eng->stack_ptr;
   struct rnf_state *saved_rnf = eng->cur_rnf;
+#if WANT_JIT_WASM
+  int saved_jdepth = eng->jit_depth;
+#endif
 #if WANT_ERRNO
   int saved_errno = errno;
 #endif
@@ -751,6 +754,9 @@ run_callback(struct engine *eng, char **msgp, int may_block)
   eng->cur_handler = saved_handler;
   eng->cur_rnf = saved_rnf;
   eng->main_thread = saved_main;
+#if WANT_JIT_WASM
+  eng->jit_depth = saved_jdepth;
+#endif
 #if WANT_ERRNO
   errno = saved_errno;
 #endif

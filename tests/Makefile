@@ -114,6 +114,40 @@ testbrowserrts:
 	MHSDIR=.. $(CRMHS) BrowserRtsOther -oBrowserRtsOther.comb && MHS_COMB=BrowserRtsOther.comb node rts.js > BrowserRtsOther.out && diff BrowserRtsOther.ref BrowserRtsOther.out
 	rm -f rts.js JSVal.comb BrowserRtsOther.comb
 
+# The JIT for WebAssembly: the output with compiled code is that of the
+# interpreter (JitWasm.ref), and compiled code ran (+RTS -v counts its calls).
+testjitwasm:
+	MHSDIR=.. $(CRMHS) -temscripten_jit JitWasm -of.js && node f.js +RTS -v -RTS > JitWasm.tmp 2>&1 && \
+	  grep -v '^ ' JitWasm.tmp > JitWasm.out && diff JitWasm.ref JitWasm.out && \
+	  grep -E ' [1-9][0-9,]* calls of compiled code' JitWasm.tmp && rm -f JitWasm.tmp
+
+# The semantics of compiled code of the JIT for WebAssembly against the
+# interpreter (WasmJitSem.ref): each instruction kind runs in compiled code,
+# 138 functions compile (the loop of declOne is declined and stays its graph),
+# with any heap and in the browser too (see the collection before the
+# compiles in WasmJitSem.hs), two compiled functions run their original graph
+# once, at the depth guard (sumRec and deepRec; one more would show a depth
+# left wrong), and the self loop sumLoop allocates no spine after its first
+# iteration.
+testwasmjitsem:
+	MHSDIR=.. $(CRMHS) -temscripten_jit WasmJitSem -of.js && node f.js +RTS -v -RTS > WasmJitSem.tmp 2>&1 && \
+	  grep -v '^ ' WasmJitSem.tmp > WasmJitSem.out && diff WasmJitSem.ref WasmJitSem.out && \
+	  grep -E '^ +138 functions compiled' WasmJitSem.tmp && \
+	  grep -E ' calls of compiled code \(2 original graphs, 138 modules' WasmJitSem.tmp && \
+	  grep -E '^ sumLoop cells per iteration: 2$$' WasmJitSem.tmp && rm -f WasmJitSem.tmp
+
+# The Jit tests for the JIT for WebAssembly, each inside a callback, against the
+# interpreter (see jitwasm.sh).  Version 1 compiles only at an explicit compile,
+# so they run without +RTS -j.  TEST.jitref has the functions that each test
+# compiles and declines.  JITGC=1 adds the collection stress, +RTS -jgc.
+# JitWasmAuto and JitWasmResched use +RTS -jgc31 instead: with a collection at
+# each allocation of compiled code they run for hours.  Both groups run, and
+# the target fails at the end if one of them failed.
+testjitwasmall:
+	MHSDIR=.. sh jitwasm.sh "$(CRMHS)" JitWasm JitWasmCompile JitWasmSelfLoop JitWasmCCall JitWasmSeqDiv; a=$$?; \
+	  MHSDIR=.. JITGCN=31 sh jitwasm.sh "$(CRMHS)" JitWasmAuto JitWasmResched; b=$$?; \
+	  [ $$a = 0 ] && [ $$b = 0 ]
+
 testjscallback:
 	MHSDIR=.. $(CRMHS) -temscripten JSCallback -of.js && node f.js > JSCallback.out 2>&1 && diff JSCallback.ref JSCallback.out
 

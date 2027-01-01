@@ -218,8 +218,24 @@ enum jc_iop {
   JI_EV_LOAD,                   /* reload pinned evaluator regs from eng after a C call */
   JI_CCALL_ARG,                 /* load C ABI arg a (ty='d'/'f'/'g') from JR_R0 (b=0) or C stack (b=1) */
   JI_CCALL_CALL,                /* call C function imm64 (rel branch or scratch reg x16/r11) */
-  JI_CCALL_RET                  /* convert C return value of type ty ('d'/'f'/'i'/'u') into JR_R0 */
+  JI_CCALL_RET,                 /* convert C return value of type ty ('d'/'f'/'i'/'u') into JR_R0 */
+  JI_CALL_JIT,                  /* WebAssembly: evaluate R0, an application of a compiled function with a
+                                   arguments, calling it directly (imm -1: the function at index imm64 of
+                                   the table; -2: this function); see Note [Direct calls of compiled code] */
 };
+
+/* The names of the instructions, for the listings. */
+static const char *const jc_iopname[] = {
+  "LABEL", "LI", "B", "BCOND", "TBZW", "TBNZW", "BR", "BLR", "RET", "JMP_ABS", "CALL_ABS", "MOV", "MOVW",
+  "ADD", "SUB", "MUL", "SDIV", "UDIV", "SREM", "UREM", "AND", "OR", "XOR", "SHL", "SHR", "SAR", "MSUB",
+  "NEG", "NOT", "CLZ", "CTZ", "POPCNT", "ADDI", "SUBI", "SHLI", "SHRI", "SARI", "CMP", "CMPI", "CMNI",
+  "CMPIW", "SUBSIW", "LOAD", "LOADU", "STORE", "LOADM", "STOREM", "PUSH", "POP", "POP2", "CPUSH", "CPOP",
+  "CPOP2", "CSUB", "UNLINK_JF", "UBFXW", "ANDIW_BITS", "ORI1", "BIC1", "SHRIW", "ADDSTKW", "FMOVTO",
+  "FMOVFROM", "FADD", "FSUB", "FMUL", "FDIV", "FNEG", "FRINTZ", "FRINTM", "FRINTP", "FRINTN", "SCVTF",
+  "UCVTF", "FCVTZS", "FCVT", "FCMP", "CHECK_RNF", "EV_SAVE", "EV_LOAD", "CCALL_ARG", "CCALL_CALL",
+  "CCALL_RET", "CALL_JIT",
+};
+_Static_assert(sizeof jc_iopname / sizeof jc_iopname[0] == JI_CALL_JIT + 1, "jc_iopname");
 
 struct jc_insn {
   uint8_t     op;               /* enum jc_iop */
@@ -230,7 +246,27 @@ struct jc_insn {
   const char *cmt;              /* JI_LI: a comment for the listing */
 };
 
-#if defined(__aarch64__)
+
+/* jc_wasm: expand the instructions for the WebAssembly backend, jit_wasm.c. */
+#if WANT_JIT_WASM
+#define jc_wasm 1
+#else
+#define jc_wasm 0
+#endif
+/* The blocks are also for the WebAssembly target. */
+#define JC_WASM_BLOCKS WANT_JIT_WASM
+#define JC_PTR_SIZE ((int)sizeof(NODEPTR))
+#define JC_INT_SIZE ((int)sizeof(value_t))
+/* Version 1 of the WebAssembly JIT does not compile why. */
+#if WANT_JIT_WASM
+#define jc_wasm_decline(why) jc_fail(why)
+#else
+#define jc_wasm_decline(why) ((void)0)
+#endif
+
+#if WANT_JIT_WASM
+/* jit_wasm.c is included below, after the runtime helpers, which it names. */
+#elif defined(__aarch64__)
 #include "jit_arm64.c"
 #elif defined(__x86_64__) && !defined(_WIN32)
 #include "jit_x86_64.c"
@@ -469,9 +505,16 @@ struct jc_env {
   int            ix;
   int            lbl;           /* join label for JN_JOIN */
   NODEPTR        ref;
+  NODEPTR        callee;        /* JN_DIRECT of a lazy let, or JN_PARAM: its node applies */
+  int            nargs;         /*   callee to nargs arguments, or callee is 0; see jc_let_callee */
 };
 
 struct jc_def { int var; struct jc_exp *exp; NODEPTR orig; };  /* orig is its node in the graph */
+
+/* What a lifted function knows about a parameter: its caller passes a partial
+ * application of the compiled function f to n arguments, or f is 0.  See Note
+ * [Direct calls at the force of a lazy let]. */
+struct jc_pap { NODEPTR f; int n; };
 
 static int *jc_uses;            /* the number of uses of each entry by the copies */
 static int *jc_sizes;           /* jc_entry_size of each entry, 0 if it is not known yet */
@@ -1319,6 +1362,10 @@ static const char *const jc_hname[] = {
   [JH_JIT_EVALA] = "L_jit_evala", [JH_JIT_YIELD_LOOP] = "L_jit_yield_loop",
 };
 
+#if WANT_JIT_WASM
+#include "jit_wasm.c"
+#endif
+
 /* A stack slot is given by its distance from the stack pointer, in entries.
  * A node on the stack that is an argument or a field is an application
  * whose argument it is. */
@@ -1429,7 +1476,10 @@ static const char *const jc_hname[] = {
   B(TAIL_JIT)                   /* push a-1 spine cells (in one block, or linked if l3), R0 := D_JIT imm, slice check -> l1, jump to code */ \
   B(PUSH_SPINE)                 /* push a-1 contiguous spine cells from R0, R0 := prim imm (if b) else T3 */ \
   B(SELF_TAIL_CALL)             /* a tail call of the function itself: */ \
-  B(MOVE_ARGS)                  /*   move the a new arguments, which are on top of b entries, to the parameters */
+  B(MOVE_ARGS)                  /*   move the a new arguments, which are on top of b entries, to the parameters */ \
+  /* A loop of the function itself on WebAssembly, see Note [Self loops on WebAssembly]. */ \
+  B(SPINE_OWN_TEST)             /* jump to l1 if the spine on the stack is the loop's own */ \
+  B(SPINE_UPDATE)               /* store the a new arguments, on top of b entries, in the spine; loop, or l1 */
 
 enum jc_bop {
 #define B(name) JB_##name,
@@ -1476,6 +1526,9 @@ static struct {
   struct jc_blist code;         /* the blocks */
   struct jc_blist stubs;        /* the blocks of the slow paths, which follow the code */
   int             self_slot;    /* the slot with the function, counted from the first slot */
+  int             self_var;     /* the variable of the function itself, without a self loop, or JC_NOVAR */
+  int             self_arity;
+  int             self_entry_lbl; /* the start of a self loop on WebAssembly, or -1 */
   int             max_push;     /* the most entries pushed below the stack pointer at entry */
   int             depth_base;   /* entries below the entry stack pointer = depth + depth_base */
   int             yield_lbl;    /* shared L_evala_yield stub for TAIL_JIT, or -1 */
@@ -1666,6 +1719,8 @@ jc_bind(struct jc_env *env, int v, int kind, int ix, bool ev)
   e->kind = (uint8_t)kind;
   e->ix = ix;
   e->ev = ev;
+  e->callee.node_bits = 0;
+  e->nargs = 0;
   return e;
 }
 
@@ -1781,6 +1836,9 @@ jc_direct_ffi(struct jc_env *env, struct jc_exp *e, const struct ffi_entry **out
       ngpr++;
   }
   if (sig[1 + n] != '\0')
+    return false;
+  /* Version 1 of the WebAssembly JIT calls C directly only with numbers. */
+  if (JC_WASM_BLOCKS && strchr(sig, 'p'))
     return false;
 #if defined(__aarch64__)
   if (ngpr > 8 || nfp > 8)
@@ -1994,6 +2052,57 @@ jc_unwrap_boxed_id(struct jc_env *env, struct jc_exp *e)
       (inner->kind == JE_LIT || (inner->kind == JE_VAR && jc_is_evaluated(env, inner->var))))
     return inner;
   return e;
+}
+
+/* The compiled function that the variable v names, if it exists when this
+ * function is compiled, else a node with bits 0.  A forwarding stub that does
+ * not know its function yet (jc_mkstub) would only return to the helper, so
+ * it is not one.  See Note [Direct calls of compiled code] in jit_wasm.c. */
+static NODEPTR
+jc_known_jit(struct jc_env *env, int v)
+{
+  struct jc_env *ve = jc_lookup(env, v);
+  if (ve && ve->kind == JN_REF && !is_VIRT(ve->ref) && FUN(ve->ref).node_bits == MK_DATA_TAG(D_JIT) &&
+      !(JIT(ve->ref)->jd_nrefs == 1 && JIT(ve->ref)->jd_refs[0].node_bits == combI.node_bits))
+    return ve->ref;
+  return (NODEPTR){ .node_bits = 0 };
+}
+
+/* On WebAssembly, record in le, the entry of a lazy let with the right side e,
+ * that its thunk is an application of a compiled function that exists now,
+ * directly or through a let or a parameter that is a partial application of
+ * it.  See Note [Direct calls at the force of a lazy let]. */
+static void
+jc_let_callee(struct jc_env *env, struct jc_exp *e, struct jc_env *le)
+{
+  int n;
+  struct jc_exp *h = jc_head(jc_unwrap_boxed_id(env, e), &n);
+  if (!JC_WASM_BLOCKS || n == 0 || h->kind != JE_VAR)
+    return;
+  NODEPTR f = jc_known_jit(env, h->var);
+  struct jc_env *hv = jc_lookup(env, h->var);
+  if (!f.node_bits && hv && (hv->kind == JN_DIRECT || hv->kind == JN_PARAM) && hv->callee.node_bits) {
+    f = hv->callee;
+    n += hv->nargs;
+  }
+  if (f.node_bits && n <= (int)JIT(f)->jd_arity) {
+    le->callee = f;
+    le->nargs = n;
+  }
+}
+
+/* On WebAssembly, give the force k, at depth, of the variable v the compiled
+ * function to call if v is a lazy let whose thunk applies it to all its
+ * arguments.  See Note [Direct calls at the force of a lazy let]. */
+static void
+jc_let_force(struct jc_env *v, struct jc_block *k, int depth)
+{
+  if (!JC_WASM_BLOCKS || v->kind != JN_DIRECT || !v->callee.node_bits ||
+      v->nargs != (int)JIT(v->callee)->jd_arity)
+    return;
+  k->imm = v->callee.node_bits;
+  (void)jc_add_ref(v->callee);  /* keeps the callee alive, see Note [Direct calls of compiled code] */
+  jc_note_depth(depth + v->nargs);      /* JI_CALL_JIT pushes the spine */
 }
 
 /* True if a JP_DIV primitive p with divisor b can never raise DivideByZero
@@ -2559,6 +2668,7 @@ jc_seq_arg(int arity, int depth, struct jc_env *env, struct jc_exp *x)
       b->l1 = jc_fresh_lbl();
       b->l2 = depth;
       b->l3 = jc_cg.cpush;
+      jc_let_force(v, b, depth);
       return jc_mark_evaluated(x->var, env);
     }
   }
@@ -2723,6 +2833,8 @@ jc_emit_arith2(int depth, enum node_tag op, struct jc_prim p, int rhs_in_t0, int
  * with the variables that became known to be evaluated.
  * save_depth is how many of {JR_T2, JR_T3} are currently holding outer saved LHS values.
  * The value of a variable is the payload of its value node, whatever its type. */
+static void jc_direct_callee(struct jc_env *env, struct jc_exp *e, struct jc_block *k);
+
 static struct jc_env *
 jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty, int save_depth)
 {
@@ -2761,6 +2873,7 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
       k->l2 = depth;
       k->l3 = jc_cg.cpush;
       k->var = e->var;
+      jc_let_force(v, k, depth);
       jc_cg.r0_var = e->var;
       return jc_mark_evaluated(e->var, env);
     }
@@ -2874,6 +2987,7 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
   k->ty = (uint8_t)ty;
   k->a = depth;
   k->b = jc_cg.cpush;
+  jc_direct_callee(env, e, k);
   return env;
 }
 
@@ -3081,19 +3195,139 @@ jc_tail_compact2(int arity, int depth, struct jc_env *env, int ck, struct jc_exp
   }
 }
 
-enum jc_tail_kind { JTK_TOP, JTK_CON, JTK_JIT, JTK_UNWIND };
+enum jc_tail_kind { JTK_TOP, JTK_CON, JTK_JIT, JTK_UNWIND, JTK_SELF };
 
-/* The tail call of the compiled function jit_fn at the end of jc_tail_app.
- * linked is true on the slow path, where the spine cells are not in one
- * block: each is the function field of the one before.  So the slow path
- * also stays in compiled code.  The reference keeps the callee alive as long
- * as the code that jumps to it. */
+/* Note [Self loops on WebAssembly]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A tail call of the function itself with all its arguments (JTK_SELF) is a
+jump back to the start of the function, before JB_PUSH_SELF_ENTRY, with the
+new spine on the stack and the function in R0.  The locals of the module
+keep the state, so the call does not write the state to eng, does not load
+it again, and does not check the entry again.
+
+The spine of the first entry is not the loop's own: its inner cells can be
+shared, for example by a partial application that another expression also
+uses.  So the first tail call builds a new spine, as any tail call does,
+makes the redex its outermost cell (JB_OVERWRITE_REDEX), and sets JR_LR.
+Each later tail call finds JR_LR set (JB_SPINE_OWN_TEST) and stores the new
+arguments in the cells of that spine (JB_SPINE_UPDATE).  So only the first
+iteration allocates the spine, and each iteration after it allocates only
+what its arguments need.  JR_LR is free on WebAssembly (it is the return
+address of the native back ends); a local of a new frame is 0.
+
+The redex is always the application of the function to the arguments of the
+last iteration.  Their value is the value of the redex, as for the first
+arguments.  So an exception, or a collection, that finds the loop in the
+middle finds a correct redex: an evaluation of it after a caught exception
+starts again from those arguments.  The native self loop blackholes the
+redex and repairs it with the frame chain at an unwind
+(jit_restore_self_loops); this target has no frame chain.  The redex also
+does not keep the arguments of an earlier iteration alive, as the
+interpreter, which overwrites the redex at each step, does not.
+
+The stores of one iteration are one step.  jc_self_loop_own computes each
+new argument as a node and pushes it (jc_to_r0, JB_PUSH) before
+JB_SPINE_UPDATE.  Those computations can call a helper, take an allocation
+slow path, or raise, and while they run the spine holds the arguments of
+the iteration before.  The expansion of JB_SPINE_UPDATE has only loads,
+stores, and register operations until the last store: no call, no
+allocation, no division.  The first iteration is the same: jc_tail_app
+builds all the cells, on its fast or its slow path, before the two stores
+of JB_OVERWRITE_REDEX.  So no exception and no collection can find the
+arguments of two iterations in the spine, and no test can force that case.
+
+Only the redex and the stack entries of the loop's frame point to the cells
+of its own spine:
+  * The body never gets a cell of the spine as a value.  A parameter is the
+    argument in a cell (JN_PARAM), the function is its node (slot 0), and
+    an application such as a partial application of the function gets new
+    cells (jc_fast_app).
+  * The collector does not move a cell, and it changes none of these cells:
+    their head is the D_JIT node, which no rule of gc_reduce matches, and
+    an indirection that it removes is in an argument, which then points to
+    the same value.
+  * A new evaluation of the function (a direct call, or the evaluator) is a
+    new frame, where JR_LR is 0, so its first tail call builds its own new
+    spine and never changes this one.
+  * An evaluation of the same redex from inside the body is an evaluation
+    of a thunk that needs its own value, which does not end.
+  * A nested evaluation through the helper pushes its spine above the
+    frame's entries and pops it.  An exit through the evaluator (a tail
+    call of another function) makes the redex that application and ends
+    the frame, and its cells are garbage; the next entry has JR_LR 0
+    (loopHop).  After a caught exception the frame is gone; an evaluation
+    of the redex again starts a new frame on those cells with JR_LR 0,
+    which reads them but builds a new spine (loopDiv, loopErr).
+  * No other thread runs while the frame exists.  Compiled code runs only
+    while a JavaScript callback runs, where no reschedule can happen (see
+    Note [The WebAssembly JIT] in jit_wasm.c).  So no other thread can
+    evaluate the redex or read the cells between two iterations.
+
+An iteration keeps what a tail call of compiled code keeps, and skips what
+the entry of a function does:
+  * The slice: each iteration subtracts one reduction from JR_SLICE
+    (JB_TAIL_JIT, JB_SPINE_UPDATE) and leaves to the evaluator (JH_YIELD)
+    when it is used up, as the return_call did.  JR_SLICE is a local, which
+    eng gets before each helper call, raise, and exit, so the evaluator and
+    an exception find the count of all the iterations before.
+  * The count of calls of compiled code: a tail call of the function itself
+    did not count (only the D_JIT case, jit_wasm_eval, and a direct call
+    do), and an iteration does not count either.
+  * The depth of nested calls: a tail call does not change it, and an
+    iteration does not either.
+  * JB_CHECK_STACK and JB_CHECK_ARITY: the jump goes back after them.  The
+    stack then holds the spine only, as at the entry, so the room that the
+    entry checked holds, and the spine has the same number of cells.
+So a loop of any length in one callback ends its slice as the tail calls
+did, and an exception in iteration n leaves in eng the slice of n
+iterations, the depth of the caller, and the calls that the frame made.
+
+JB_SPINE_OWN_TEST is a compare of a local with 0 and a branch in each
+iteration, with no memory operation.  JR_LR is a local of the frame and
+not state of the evaluator: no helper reads or changes it, and a call does
+not change the locals of the caller, so it is not written to eng or loaded
+from eng around a call.
+
+A stub of the native back end never takes the branch of JB_SPINE_OWN_TEST,
+which is empty there. */
+
+/* The tail call of the function itself in a self loop on WebAssembly, when
+ * the spine on the stack is the loop's own: the new arguments go into the
+ * cells of the spine.  See Note [Self loops on WebAssembly]. */
 static void
-jc_tail_jit(int tail_n, NODEPTR jit_fn, bool linked)
+jc_self_loop_own(int arity, int depth, struct jc_env *env, struct jc_exp *e, int n)
+{
+  int lown = jc_fresh_lbl();
+  jc_emit(JB_SPINE_OWN_TEST)->l1 = lown;
+  JC_STUB({
+      jc_emit_l(JB_LABEL, lown);
+      struct jc_exp **as = jc_args(e, n, 0);
+      /* Build all the new arguments on the stack, then store them. */
+      for (int i = 0; i < n; i++) {
+        jc_to_r0(arity, depth + i, env, as[i]);
+        jc_emit_r(JB_PUSH, JR_R0);
+      }
+      jc_note_depth(depth + n);
+      struct jc_block *su = jc_emit_a(JB_SPINE_UPDATE, n);
+      su->b = depth;
+      su->l1 = jc_yield_lbl();
+    });
+}
+
+/* The tail call of compiled code at the end of jc_tail_app: of jit_fn
+ * (JTK_JIT), or of the function itself (JTK_SELF, the function in T3).
+ * linked is true for the slow path, where the spine cells are not in one
+ * block.  So the slow path also stays in compiled code. */
+static void
+jc_tail_jit(enum jc_tail_kind tk, int tail_n, NODEPTR jit_fn, bool linked)
 {
   struct jc_block *tj = jc_emit_a(JB_TAIL_JIT, tail_n);
-  tj->imm = jit_fn.node_bits;
-  (void)jc_add_ref(jit_fn);
+  if (tk == JTK_SELF) {
+    tj->b = 1;                  /* the function itself, in T3 */
+  } else {
+    tj->imm = jit_fn.node_bits;
+    (void)jc_add_ref(jit_fn);   /* keeps the callee alive, see Note [Direct calls of compiled code] in jit_wasm.c */
+  }
   tj->l1 = jc_yield_lbl();
   tj->l3 = linked;
 }
@@ -3104,7 +3338,10 @@ jc_tail_jit(int tail_n, NODEPTR jit_fn, bool linked)
  *  - JTK_CON: push con_n-1 spine cells and return directly via JH_RET;
  *  - JTK_JIT: push tail_n-1 spine cells, check slice, and jump directly to JIT code;
  *  - JTK_UNWIND: pre-push tail_n-1 spine cells and jump to JH_TOP with head in R0;
- *  - JTK_TOP: jump to JH_TOP as usual. */
+ *  - JTK_TOP: jump to JH_TOP as usual;
+ *  - JTK_SELF: as JTK_UNWIND, for a call of the function itself with all its
+ *    arguments; on WebAssembly a tail call of its own f, see
+ *    Note [Tail calls of compiled code] in jit_wasm.c. */
 static void
 jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e,
             enum jc_tail_kind tk, struct jc_exp *head, int tail_n, NODEPTR jit_fn)
@@ -3121,6 +3358,8 @@ jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e,
     jc_emit_a(JB_TAIL_JUMP, JH_TOP);
     return;
   }
+  if (tk == JTK_SELF && jc_cg.self_entry_lbl >= 0)
+    jc_self_loop_own(arity, depth, env, e, tail_n);
   int lslow = 0, ljoin = 0;
   if (k > 0) {
     lslow = jc_fresh_lbl();
@@ -3141,7 +3380,7 @@ jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e,
     jc_load_leaf_to(JR_T1, depth, env, a);
   if (k > 0)
     jc_emit_a(JB_BUMP, k);
-  if (tk == JTK_UNWIND && head->kind == JE_VAR)
+  if ((tk == JTK_UNWIND || tk == JTK_SELF) && head->kind == JE_VAR)
     jc_load_leaf_to(JR_T3, depth, env, head);
   jc_emit_a(JB_OVERWRITE_REDEX, pop);
   switch (tk) {
@@ -3153,7 +3392,8 @@ jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e,
     jc_emit_a(JB_TAIL_JUMP, JH_RET);
     break;
   case JTK_JIT:
-    jc_tail_jit(tail_n, jit_fn, false);
+  case JTK_SELF:
+    jc_tail_jit(tk, tail_n, jit_fn, false);
     break;
   case JTK_UNWIND: {
     struct jc_block *ps = jc_emit_a(JB_PUSH_SPINE, tail_n);
@@ -3176,11 +3416,13 @@ jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e,
         jc_push_exp(arity, depth, env, f);
         jc_push_exp(arity, depth + 1, env, a);
         jc_emit(JB_POP_PAIR);
+        if (tk == JTK_SELF && head->kind == JE_VAR)
+          jc_load_leaf_to(JR_T3, depth, env, head);
         jc_emit_a(JB_OVERWRITE_REDEX, pop);
         if (tk == JTK_TOP)
           jc_emit_l(JB_JUMP, ljoin);
-        else if (tk == JTK_JIT)
-          jc_tail_jit(tail_n, jit_fn, true);
+        else if (tk == JTK_JIT || tk == JTK_SELF)
+          jc_tail_jit(tk, tail_n, jit_fn, true);
         else
           jc_emit_a(JB_TAIL_JUMP, (tk == JTK_CON && tail_n == 1) ? JH_RET : JH_TOP);
       });
@@ -3415,6 +3657,34 @@ jc_wrap_lets(struct jc_exp *lets, struct jc_exp *body)
     lets = next;
   }
   return body;
+}
+
+/* On WebAssembly, if e is an application of a compiled function with all its
+ * arguments, mark the evaluation k of it, at depth k->a, as a direct call:
+ * l3 is 1 for the function itself, 2 for the compiled function imm, and l2
+ * the number of arguments, which JI_CALL_JIT pushes without a check.  See
+ * Note [Direct calls of compiled code] in jit_wasm.c. */
+static void
+jc_direct_callee(struct jc_env *env, struct jc_exp *e, struct jc_block *k)
+{
+  int n;
+  struct jc_exp *h = jc_head(jc_unwrap_boxed_id(env, e), &n);
+  if (!JC_WASM_BLOCKS || n == 0 || h->kind != JE_VAR)
+    return;
+  if (h->var == jc_cg.self_var && n == jc_cg.self_arity) {
+    k->l3 = 1;
+    k->l2 = n;
+    jc_note_depth(k->a + n);    /* JI_CALL_JIT pushes the spine */
+    return;
+  }
+  NODEPTR f = jc_known_jit(env, h->var);
+  if (f.node_bits && (int)JIT(f)->jd_arity == n) {
+    k->l3 = 2;
+    k->l2 = n;
+    k->imm = f.node_bits;
+    (void)jc_add_ref(f);        /* keeps the callee alive, see Note [Direct calls of compiled code] */
+    jc_note_depth(k->a + n);    /* JI_CALL_JIT pushes the spine */
+  }
 }
 
 /* Compile an expression in tail position: its value is the value of the function. */
@@ -3676,6 +3946,7 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
             k->l2 = depth;
             k->l3 = jc_cg.cpush;
             k->var = inner->var;
+            jc_let_force(v, k, depth);
             env = jc_mark_evaluated(inner->var, env);
           } else if (jc_cg.r0_var == inner->var) {
             jc_cg.r0_var = e->var;
@@ -3722,8 +3993,9 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
         jc_emit(JB_LET1)->var = e->var;
         jc_to_r0(arity, depth, env, e->a);
         jc_emit_r(JB_PUSH, JR_R0);
-        jc_tail(loop, arity, depth + 1, jc_bind(env, e->var, JN_DIRECT, depth,
-                                                jc_is_whnf(e->a) || jc_computed(env, e->a)), e->b);
+        struct jc_env *le = jc_bind(env, e->var, JN_DIRECT, depth, jc_is_whnf(e->a) || jc_computed(env, e->a));
+        jc_let_callee(env, e->a, le);
+        jc_tail(loop, arity, depth + 1, le, e->b);
       }
     }
     return;
@@ -3939,6 +4211,11 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
       jc_tail_app(arity, depth, env, e, JTK_CON, h, n, NIL_NODEPTR);
       return;
     }
+    if (JC_WASM_BLOCKS && h->kind == JE_VAR && h->var == jc_cg.self_var && n == jc_cg.self_arity) {
+      jc_note_depth(n - entry_arity - jc_cg.depth_base);
+      jc_tail_app(arity, depth, env, e, JTK_SELF, h, n, NIL_NODEPTR);
+      return;
+    }
     if (h->kind == JE_VAR) {
       struct jc_env *ve = jc_lookup(env, h->var);
       if (ve && ve->kind == JN_REF && !is_VIRT(ve->ref) &&
@@ -4029,7 +4306,7 @@ jc_i(int op, int a, int b, int c, int imm)
   i->imm = imm;
 }
 
-#if !defined(__x86_64__)
+#if !defined(__x86_64__) && !WANT_JIT_WASM
 static void
 jc_i4(int op, int a, int b, int c, int d)
 {
@@ -4079,8 +4356,8 @@ jc_li(int r, uint64_t v, const char *cmt)
 #define I_ADDI(rd, rn, imm)  jc_i(JI_ADDI, (rd), (rn), 0, (imm))
 #define I_CMP(rn, rm)        jc_i(JI_CMP, (rn), (rm), 0, 0)
 #define I_CMPI(rn, imm)      jc_i(JI_CMPI, (rn), 0, 0, (imm))
-#define I_LOAD(rt, rn, off)  jc_i2imm(JI_LOAD, (rt), (rn), (off), WORD)
-#define I_STORE(rt, rn, off) jc_i2imm(JI_STORE, (rt), (rn), (off), WORD)
+#define I_LOAD(rt, rn, off)  jc_i2imm(JI_LOAD, (rt), (rn), (off), JC_PTR_SIZE)
+#define I_STORE(rt, rn, off) jc_i2imm(JI_STORE, (rt), (rn), (off), JC_PTR_SIZE)
 #define I_LOADV(rt, rn, off, ty)  jc_i2imm(JI_LOAD, (rt), (rn), (off), jc_vwidth(ty))
 #define I_STOREV(rt, rn, off, ty) jc_i2imm(JI_STORE, (rt), (rn), (off), jc_vwidth(ty) < 0 ? -jc_vwidth(ty) : jc_vwidth(ty))
 #define I_PUSH(rt)           jc_i(JI_PUSH, (rt), 0, 0, 0)
@@ -4091,6 +4368,7 @@ jc_li(int r, uint64_t v, const char *cmt)
 #define WORD_SHIFT           (WORD == 8 ? 3 : 2)         /* log2(WORD) */
 #define CELL                 ((int)NODE_SIZE)
 #define ARG_OFF              ((int)offsetof(struct node, uarg))
+
 
 /* Call, or jump to, a runtime helper. */
 static void
@@ -4104,10 +4382,16 @@ jc_x_call(int h)
 
 /* Call L_jit_evala (which pushes a 48-byte struct jit_frame and branches into
  * L_evala_top), record the resched() checkpoint site, and emit the epilogue
- * that pops the remaining 32 bytes and unlinks jit_frame_top. */
+ * that pops the remaining 32 bytes and unlinks jit_frame_top.  The
+ * WebAssembly target has no frame chain and no checkpoint: the nested
+ * evaluation is a call of a C function. */
 static void
 jc_x_jit_evala(int resume_insn, int depth, int cpush, int flags)
 {
+  if (jc_wasm) {
+    jc_x_call(JH_JIT_EVALA);
+    return;
+  }
 #if defined(__x86_64__)
   /* Reserve +16..+47 on C stack before call (which pushes jf_ret_pc at +8;
    * L_jit_evala then pushes jf_saved_rstk at +0, keeping rsp 16-byte aligned). */
@@ -4146,9 +4430,9 @@ jc_vwidth(int ty)
 {
   switch (ty) {
   case JT_INT:
-    return sizeof(value_t) == 8 ? 8 : -(int)sizeof(value_t);
+    return JC_INT_SIZE == 8 ? 8 : -JC_INT_SIZE;
   case JT_PTR: case JT_ARR: case JT_FORPTR: case JT_FUNPTR:
-    return (int)sizeof(void *);
+    return JC_PTR_SIZE;
   default:
     return 8;
   }
@@ -4158,7 +4442,7 @@ jc_vwidth(int ty)
 static int
 jc_iwidth(int ty)
 {
-  return ty == JT_INT ? (int)sizeof(value_t) : 0;
+  return ty == JT_INT ? JC_INT_SIZE : 0;
 }
 
 /* Set imm2 of the last instruction, its width. */
@@ -4219,6 +4503,120 @@ jc_x_whnf_check(int lslow, int ldone)
   I_BCOND(JC_LS, ldone);
 }
 
+/* Note [Direct calls at the force of a lazy let]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+On WebAssembly, the force of a lazy let (JB_EVAL_UNBOX_DIRECT, JB_SEQ_DIRECT)
+evaluates the thunk of the let with a direct call of compiled code
+(JI_CALL_JIT, see Note [Direct calls of compiled code] in jit_wasm.c) when
+the thunk is an application of a known compiled function to all its
+arguments.  Else the helper evaluates it, as before.
+
+The front end only selects the function.  At the let, jc_let_callee records
+that the right side applies a compiled function f that exists now to n
+arguments.  The head of the right side can also be a partial application of
+f to m arguments (the look-through): a lazy let of the same function, or a
+parameter of a lifted function whose caller passes such a let, or such a
+parameter of its own.  The lifter finds these (jc_lift_pap) and gives each
+lifted function what its caller passes (struct jc_pap, in jc_lift_helper).
+Then n is m plus the arguments of the right side.
+
+The condition of the hint on a parameter.  jc_lift_helper makes a function
+of an expression e of the parent: its parameters are first the free
+variables v1 .. vk of e, in that order, and then the lambdas of e.  The
+parent gets the call `lift v1 .. vk` in place of e.  When e is recursive
+(let v = d in v), each use of v in d becomes that same call, so a call of
+the function itself, also from a function that is lifted out of it later,
+passes v1 .. vk in the first k places again, where they are its own
+parameters or parameters that hold them.  No other expression names the
+lifted function.  So each call passes the value of the parent's vi in place
+i.  Parameter i (i < k) gets the hint if the parent binds vi by a let to a
+partial application of a compiled function that exists now, or vi is a
+parameter of the parent with such a hint (jc_lift_pap).  So a hint goes
+through any number of levels: a function lifted out of a lifted function
+gets it from a parameter with a hint.  A parameter after the k, which a call
+of the function itself can change, never gets a hint.  So no call passes
+another expression in a place with a hint, the front end has no hint to
+drop, and no program can give a lifted function a wrong hint; the rows of
+WasmJitSem show the cases around it (letPap, letSwap, laterA).
+
+At a force, jc_let_force puts f in imm of the block if n is the arity of f,
+and adds the arity to the depth of the force, because JI_CALL_JIT pushes
+the spine without a check.  The force of a let of a call of the function
+itself uses the helper: the code does not have the node of the function as
+a constant.  No force in the programs that were measured needs it.  A
+function that does not exist as compiled code when the lifted function is
+compiled (one that the back end declines, or one that is compiled later and
+is still a forwarding stub) gives no hint.
+
+The node in the slot can be different at the force from the node that the
+let made:
+  * Other code, compiled or the evaluator, evaluated it.  Then it is a value
+    node or an indirection, which have a data tag.
+  * A collection changed it.  The collector does not move a cell, and no rule
+    of gc_reduce matches an application whose head is a D_JIT node.  But an
+    indirection that it removes can change a field.
+  * It is under evaluation.  This target has no blackhole, so it is still an
+    application: of f, or of the function of a later tail call.
+  * For the look-through, the function field of the node is the partial
+    application: the node of the other let, or the argument.  That node can
+    also be different at run time from the application that its let made,
+    for the same reasons, although each call passes the same binding (see
+    the condition of the hint above).
+So the force examines the node again, immediately before the call
+(jc_x_force_let).  From the node, the arity of f times: the node must be a
+pointer to a cell (bit 1 is 0), and the function field of the cell must be a
+pointer (bit 0 is 0), which is the next node.  The last node must be f.
+Else the helper evaluates the node.  The check has loads, tests, and
+branches only, and JI_CALL_JIT pushes the spine after it with no call and
+no allocation between them.  So when the call starts, the node is the
+application of f to all its arguments, and the call does for it what the
+D_JIT case of the evaluator does.  A node under evaluation that passes the
+check is a thunk that needs its own value: the helper does not end for it
+either, and the depth guard of JI_CALL_JIT limits the nested calls.
+
+The redex of the call is the outermost cell of the spine, which is the node
+of the let.  So the callee updates that node as the evaluator does: an exit
+with a value writes the value into it (JB_RETURN_VALUE, JB_SETIND_REDEX,
+JB_RETURN_COMPACT2), and another exit makes it an application with the same
+value, from which the helper continues (JI_CALL_JIT).  An exception unwinds
+through the call as through other direct calls, and leaves the node an
+application with the same value, which a later force evaluates again.
+After the call the force stores R0 in the slot, as after the helper. */
+
+/* R0 := the value of the node R0 of the lazy let of the force b: on
+ * WebAssembly a direct call if b has a compiled function, else the helper.
+ * See Note [Direct calls at the force of a lazy let]. */
+static void
+jc_x_force_let(const struct jc_block *b, int resume_insn, int flags)
+{
+  if (!jc_wasm || !b->imm) {
+    jc_x_jit_evala(resume_insn, b->l2, b->l3, flags);
+    return;
+  }
+  NODEPTR f = { .node_bits = (tag_t)b->imm };
+  int n = (int)JIT(f)->jd_arity;
+  int lhelp = jc_fresh_lbl();
+  int ldone = jc_fresh_lbl();
+  I_MOV(JR_T0, JR_R0);
+  for (int k = 0; k < n; k++) {
+    jc_i2imm(JI_TBNZW, JR_T0, 0, lhelp, 1);     /* not a pointer to a cell */
+    I_LOAD(JR_T0, JR_T0, 0);
+    jc_i2imm(JI_TBNZW, JR_T0, 0, lhelp, 0);     /* a data tag, not an application */
+  }
+  jc_li(JR_T1, b->imm, "callee");
+  I_CMP(JR_T0, JR_T1);
+  I_BCOND(JC_NE, lhelp);
+  struct jc_insn *ci = jc_insn(JI_CALL_JIT);
+  ci->a = (uint8_t)n;
+  ci->imm = -1;
+  ci->imm64 = (uint64_t)(uintptr_t)JIT(f)->jd_code;
+  ci->cmt = "let";
+  I_B(ldone);
+  I_LABEL(lhelp);
+  jc_x_jit_evala(resume_insn, b->l2, b->l3, flags);
+  I_LABEL(ldone);
+}
+
 static void
 jc_expand(struct jc_block *b)
 {
@@ -4245,7 +4643,7 @@ jc_expand(struct jc_block *b)
     I_BCOND(b->cond, b->l1);
     break;
   case JB_TAIL_JUMP:
-    if (a == JH_RET) {
+    if (a == JH_RET && !jc_wasm) {     /* the return of L_evala */
       jc_i(JI_CPOP2, JR_BASE, JR_LR, 0, 0);
       jc_i(JI_RET, 0, 0, 0, 0);
     } else {
@@ -4375,7 +4773,11 @@ jc_expand(struct jc_block *b)
     if (b->a)
       I_LOAD(JR_R1, JR_R0, ARG_OFF);
     I_LOAD(JR_R0, JR_R1, (int)offsetof(struct jit_desc, jd_refs));
-    if (b->a) {
+    if (b->a && jc_wasm) {
+      /* The evaluator goes on with the function, which can be the graph of
+       * a declined function (Note [Declines per function]). */
+      jc_i(JI_BR, JR_R0, 0, 0, 0);
+    } else if (b->a) {
       I_LOAD(JR_R1, JR_R0, ARG_OFF);
       I_LOAD(JR_R2, JR_R1, (int)offsetof(struct jit_desc, jd_code));
       jc_i(JI_BR, JR_R2, 0, 0, 0);
@@ -4544,7 +4946,7 @@ jc_expand(struct jc_block *b)
     I_BCOND(JC_EQ, ldone);
     I_LABEL(lslow);
     int r_insn = jc_ninsns;
-    jc_x_jit_evala(r_insn, b->l2, b->l3, 0);
+    jc_x_force_let(b, r_insn, 0);
     I_STORE(JR_R0, JR_STK, a * WORD);
     I_LABEL(ldone);
     if (!b->l1)
@@ -4569,8 +4971,17 @@ jc_expand(struct jc_block *b)
     break;
   }
   case JB_EVAL_UNBOX: {
-    int r_insn = jc_ninsns;
-    jc_x_jit_evala(r_insn, b->a, b->b, 0);
+    if (jc_wasm && b->l3) {
+      struct jc_insn *ci = jc_insn(JI_CALL_JIT);
+      ci->a = (uint8_t)b->l2;
+      ci->imm = b->l3 == 1 ? -2 : -1;
+      if (b->l3 == 2)
+        ci->imm64 = (uint64_t)(uintptr_t)JIT((NODEPTR){ .node_bits = (tag_t)b->imm })->jd_code;
+      ci->cmt = b->l3 == 1 ? "self" : "jit_code";
+    } else {
+      int r_insn = jc_ninsns;
+      jc_x_jit_evala(r_insn, b->a, b->b, 0);
+    }
     I_LOADV(JR_R0, JR_R0, ARG_OFF, ty);
     break;
   }
@@ -4655,7 +5066,7 @@ jc_expand(struct jc_block *b)
         I_OP3(JI_SDIV, JR_R0, lhs, rhs);
         break;
       case JD_SREM:
-#if defined(__x86_64__)
+#if defined(__x86_64__) || WANT_JIT_WASM
         /* On x86-64 idiv traps (SIGFPE) on INT64_MIN % -1; JI_SREM handles rhs == -1 -> 0. */
         I_OP3(JI_SREM, JR_R0, lhs, rhs);
 #else
@@ -4670,7 +5081,7 @@ jc_expand(struct jc_block *b)
         jc_width(jc_iwidth(ty));
         break;
       default:
-#if defined(__x86_64__)
+#if defined(__x86_64__) || WANT_JIT_WASM
         I_OP3(JI_UREM, JR_R0, lhs, rhs);
         jc_width(jc_iwidth(ty));
 #else
@@ -4723,7 +5134,19 @@ jc_expand(struct jc_block *b)
       I_OP2(JI_MOVW, JR_R0, JR_R0);
       jc_width(jc_iwidth(p.ty));
       break;
-    default:                    /* JU_CAST: no code */
+    default:                    /* JU_CAST */
+      /* A 64-bit machine needs no code.  Where an Int has 32 bits, an Int and
+       * a Word stay sign extended in a register: the cast from an Int64 or a
+       * Word64 keeps the low 32 bits, and the cast of a Word to a Word64
+       * zero extends them. */
+      if (jc_wasm && jc_iwidth(JT_INT) == 4) {
+        if (a == T_I64TOI || a == T_U64TOU) {
+          I_OP2(JI_MOVW, JR_R0, JR_R0);
+          jc_width(4);
+        } else if (a == T_UTOU64) {
+          I_OP2(JI_MOVW, JR_R0, JR_R0);
+        }
+      }
       break;
     }
     break;
@@ -4792,11 +5215,11 @@ jc_expand(struct jc_block *b)
     I_LABEL(lslow);
     int r_insn = jc_ninsns;
     I_CPUSH(JR_STK);
-    jc_x_jit_evala(r_insn, b->l2, b->l3, JSF_SAVED_STK);
+    jc_x_force_let(b, r_insn, JSF_SAVED_STK);
     I_CPOP(JR_T1);
     I_CMP(JR_STK, JR_T1);
     I_BCOND(JC_EQ, b->l1);
-    jc_i2imm(JI_LOADU, JR_R0, JR_T1, -WORD, WORD);
+    jc_i2imm(JI_LOADU, JR_R0, JR_T1, -WORD, JC_PTR_SIZE);
     I_LABEL(b->l1);
     I_MOV(JR_STK, JR_T1);
     I_STORE(JR_R0, JR_STK, a * WORD);
@@ -4916,15 +5339,31 @@ jc_expand(struct jc_block *b)
         I_PUSH(JR_T0);
       }
     }
-    if (a >= 2)
+    if (b->b) {
+      /* The function itself (JTK_SELF): on WebAssembly a jump back to the
+       * start of the function in a self loop, else a tail call of its own
+       * code; the evaluator elsewhere. */
+      I_MOV(JR_R0, JR_T3);
+      if (!jc_wasm) {
+        jc_x_jump(JH_TOP);
+        break;
+      }
+    } else if (a >= 2) {
       jc_li(JR_R0, b->imm, "D_JIT");
+    }
     jc_i(JI_SUBSIW, JR_SLICE, JR_SLICE, 0, 1);
     I_BCOND(JC_LE, b->l1);
+    if (b->b && jc_cg.self_entry_lbl >= 0) {
+      /* The spine is now the loop's own, see Note [Self loops on WebAssembly]. */
+      jc_li(JR_LR, 1, "own spine");
+      I_B(jc_cg.self_entry_lbl);
+      break;
+    }
     {
       struct jc_insn *ti = jc_insn(JI_JMP_ABS);
-      ti->imm = -1;
-      ti->imm64 = (uint64_t)(uintptr_t)JIT((NODEPTR){ .node_bits = (tag_t)b->imm })->jd_code;
-      ti->cmt = "jit_code";
+      ti->imm = b->b ? -2 : -1;
+      ti->imm64 = b->b ? 0 : (uint64_t)(uintptr_t)JIT((NODEPTR){ .node_bits = (tag_t)b->imm })->jd_code;
+      ti->cmt = b->b ? "self" : "jit_code";
     }
     break;
   case JB_PUSH_SPINE:
@@ -4941,6 +5380,32 @@ jc_expand(struct jc_block *b)
     else
       I_MOV(JR_R0, JR_T3);
     break;
+  case JB_SPINE_OWN_TEST:
+    /* See Note [Self loops on WebAssembly]. */
+    if (jc_wasm) {
+      I_CMPI(JR_LR, 0);
+      I_BCOND(JC_NE, b->l1);
+    }
+    break;
+  case JB_SPINE_UPDATE: {
+    /* The a new arguments are on top of the b slots, whose slot 0 is the
+     * function; the cells of the spine are above them, the redex last. */
+    if (!jc_wasm) {
+      jc_x_jump(JH_TOP);        /* not reached, see JB_SPINE_OWN_TEST */
+      break;
+    }
+    for (int i = 0; i < a; i++) {
+      I_LOAD(JR_T0, JR_STK, (b->b + a + i) * WORD);
+      I_LOAD(JR_T1, JR_STK, (a - 1 - i) * WORD);
+      I_STORE(JR_T1, JR_T0, ARG_OFF);
+    }
+    I_LOAD(JR_R0, JR_STK, (a + b->b - 1) * WORD);
+    I_ADDI(JR_STK, JR_STK, (a + b->b) * WORD);
+    jc_i(JI_SUBSIW, JR_SLICE, JR_SLICE, 0, 1);
+    I_BCOND(JC_LE, b->l1);
+    I_B(jc_cg.self_entry_lbl);
+    break;
+  }
   case JB_MOVE_ARGS: {
     /* The parameters of the loop are in slots 2.., and the new arguments on
      * top of the b slots. */
@@ -4973,17 +5438,24 @@ jc_expand(struct jc_block *b)
     /* Abort via T_IO_PERFORMIO if rnfNoErr is active (never call C under doing_rnf). */
     jc_i(JI_CHECK_RNF, 0, 0, 0, b->l1);
     /* Move last arg from JR_R0 first, then pop args n-2..0 from C stack. */
+    /* For the WebAssembly target, imm of an argument and of the call is the
+     * C type (ffi_sig), imm2 the position of the argument and the number of
+     * arguments. */
     for (int i = n - 1; i >= 0; i--) {
       struct jc_insn *ai = jc_insn(JI_CCALL_ARG);
       ai->ty = kind[i];
       ai->a = idx[i];
       ai->b = (i == n - 1) ? 0 : 1;
+      ai->imm = sig[1 + i];
+      ai->imm2 = i;
     }
     jc_i(JI_EV_SAVE, 0, 0, 0, 0);
     {
       struct jc_insn *ci = jc_insn(JI_CCALL_CALL);
       ci->imm64 = (uint64_t)(uintptr_t)fe->ffi_cfunc;
       ci->cmt = fe->ffi_name;
+      ci->imm = sig[0];
+      ci->imm2 = n;
     }
     jc_i(JI_EV_LOAD, 0, 0, 0, 0);
     if (sig[0] == 'd' || sig[0] == 'f' || sig[0] == 'i' || sig[0] == 'u') {
@@ -4996,6 +5468,10 @@ jc_expand(struct jc_block *b)
     jc_li(JR_R0, combPERFORMIO.node_bits, "IO.performIO");
     int r_insn = jc_ninsns;
     jc_x_jit_evala(r_insn, b->a, b->b, 0);
+    /* The evaluation does not come back (rnf_abort), but the code after it is
+     * the next stub, at another depth of the C stack: end the stub here. */
+    if (jc_wasm)
+      jc_x_jump(JH_TOP);
     break;
   }
   case JB_ARR_READ: {
@@ -5015,6 +5491,8 @@ jc_expand(struct jc_block *b)
     break;
   }
   case JB_ARR_WRITE: {
+    if (jc_wasm)
+      jc_fail("an array write (not in version 1 of the WebAssembly JIT)");
     if (b->reg == JR_R0)
       I_CPOP(JR_T0);
     else
@@ -5053,6 +5531,8 @@ jc_expand(struct jc_block *b)
   }
   case JB_BS_WRITE: {
     int shift, mem_imm, val_ty;
+    if (jc_wasm)
+      jc_fail("a ByteString write (not in version 1 of the WebAssembly JIT)");
     jc_bs_kind_info(b->a, &shift, &mem_imm, &val_ty);
     if (b->reg == JR_R0)
       I_CPOP(JR_T0);
@@ -5142,7 +5622,7 @@ jc_pp_block(FILE *f, struct jc_block *b)
   }
   fprintf(f, "; ");
   switch (b->op) {
-  case JB_JUMP: case JB_SLICE_CHECK:
+  case JB_JUMP: case JB_SLICE_CHECK: case JB_SPINE_OWN_TEST:
     fprintf(f, "%s L%d", name, b->l1);
     break;
   case JB_BRANCH:
@@ -5283,6 +5763,7 @@ jc_pp_block(FILE *f, struct jc_block *b)
     fprintf(f, "PUSH_SPINE (n=%d)", b->a);
     break;
   case JB_SELF_LOOP_PROLOGUE: case JB_SLOW_BLOCK: case JB_TAKE_BLOCK: case JB_BUMP: case JB_DROP: case JB_MOVE_ARGS:
+  case JB_SPINE_UPDATE:
     fprintf(f, "%s %d", name, b->a);
     break;
   case JB_CCALL: {
@@ -5343,6 +5824,7 @@ jc_mkjit(const uint8_t *code, int nbytes, int arity, int nrefs, const NODEPTR *r
   return n;
 }
 
+
 /* Expand and assemble the blocks. */
 static int
 jc_assemble(struct jc_block *blocks, uint8_t **code)
@@ -5374,15 +5856,78 @@ jc_list(FILE *f, struct jc_block *blocks)
     ja_list_pool(f);
 }
 
+static NODEPTR jc_fun1(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int name,
+                       const struct jc_pap *paps, int npaps);
+
+/* Note [Declines per function]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+On the WebAssembly target a function that cannot be compiled, because
+version 1 leaves it out (arity 0, an array or ByteString write) or because
+jit_wasm.c declines it, stays its original graph: jc_fun gives orig in
+place of the D_JIT node, and the rest of the compilation goes on.  The other
+functions refer to the graph, and the evaluator runs it.  A forwarding stub
+of it forwards to the graph (JB_FORWARD on this target does not look into
+the node it forwards to).  jit_wasm_declined counts these functions for the
+statistics of the runtime.  Natively a failure fails the whole compilation,
+as before. */
+#if WANT_JIT_WASM
+static counter_t jc_num_declined;       /* the functions kept as their graph */
+static const char *jc_last_decline;     /* the reason of the last one */
+
+/* The number of functions that the WebAssembly back end declined, and the
+ * reason of the last one in *why (if why is not NULL), for the statistics
+ * of eval.c. */
+counter_t jit_wasm_declined(const char **why);
+counter_t
+jit_wasm_declined(const char **why)
+{
+  if (why)
+    *why = jc_last_decline;
+  return jc_num_declined;
+}
+#endif
+
+/* Compile the function expr: see jc_fun1, and Note [Declines per function]. */
+static NODEPTR
+jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int name,
+       const struct jc_pap *paps, int npaps)
+{
+#if WANT_JIT_WASM
+  jmp_buf saved;
+  memcpy(saved, jc_failed, sizeof saved);
+  if (MHS_SETJMP(jc_failed) != 0) {
+    memcpy(jc_failed, saved, sizeof saved);
+    if (is_NIL(orig))
+      jc_fail(jc_why);
+    jc_num_declined++;
+    jc_last_decline = jc_why;
+    if (jc_debug)
+      fprintf(stderr, "JIT: declined %s: %s\n", name != JC_NOVAR ? jc_varname(name) : "", jc_why);
+    jc_why = 0;
+    return orig;
+  }
+  NODEPTR fn = jc_fun1(base_env, self, expr, orig, name, paps, npaps);
+  memcpy(jc_failed, saved, sizeof saved);
+  return fn;
+#else
+  return jc_fun1(base_env, self, expr, orig, name, paps, npaps);
+#endif
+}
+
 /* Compile the function expr, which has no case, let, or lambda that is not
  * in tail position.  self is its name for itself, if it has one, and name
- * its name for the listing. */
+ * its name for the listing.  paps has what the caller passes in the first
+ * npaps parameters (see jc_lift_helper). */
 static NODEPTR
-jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int name)
+jc_fun1(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int name,
+        const struct jc_pap *paps, int npaps)
 {
   struct jc_exp *body;
   int arity = jc_peel_lams(expr, &body);
-  bool self_loop = self != JC_NOVAR && arity > 0 && jc_has_tail_self_call(self, arity, body);
+  /* The native self loop is not used on WebAssembly: it needs a frame chain
+   * to repair an unwind (jit_restore_self_loops).  There the loop keeps the
+   * arguments in the spine, see Note [Self loops on WebAssembly]. */
+  bool self_loop = !JC_WASM_BLOCKS && self != JC_NOVAR && arity > 0 && jc_has_tail_self_call(self, arity, body);
   struct jc_env *env = base_env;
 
   memset(&jc_cg, 0, sizeof jc_cg);
@@ -5395,6 +5940,14 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
   jc_cg.max_push = self_loop ? 1 + arity : (arity == 0 ? 2 : 0);
   jc_cg.depth_base = self_loop ? -arity : 0;
   jc_cg.self_loop = self_loop;
+  jc_cg.self_var = self_loop || arity == 0 ? JC_NOVAR : self;
+  jc_cg.self_arity = arity;
+  jc_cg.self_entry_lbl = -1;
+  /* Version 1 of the WebAssembly JIT compiles no function of arity 0: a thunk
+   * that overwrites itself is a write to the graph that a restart from the
+   * root would repeat. */
+  if (arity == 0)
+    jc_wasm_decline("arity 0 (not in version 1 of the WebAssembly JIT)");
 
   int *params = jc_params(expr, arity);
   int lret = jc_fresh_lbl();
@@ -5426,10 +5979,20 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
     jc_tail(0, 0, 2, env, body);
   } else {
     /* Slot 0 is the function; the arguments stay on the spine. */
-    for (int i = arity; i-- > 0; )
+    for (int i = arity; i-- > 0; ) {
       env = jc_bind(env, params[i], JN_PARAM, i, false);
+      if (i < npaps) {
+        env->callee = paps[i].f;
+        env->nargs = paps[i].n;
+      }
+    }
     if (self != JC_NOVAR)
       env = jc_bind(env, self, JN_DIRECT, 0, true);
+    if (JC_WASM_BLOCKS && self != JC_NOVAR && jc_has_tail_self_call(self, arity, body)) {
+      /* See Note [Self loops on WebAssembly]. */
+      jc_cg.self_entry_lbl = jc_fresh_lbl();
+      jc_emit_l(JB_LABEL, jc_cg.self_entry_lbl);
+    }
     jc_emit(JB_PUSH_SELF_ENTRY);
     jc_tail(0, arity, 1, env, body);
   }
@@ -5462,6 +6025,11 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
     if (jc_debug & (JD_ABSTR | JD_ASM))
       jc_list(stderr, all.head);
   }
+#if WANT_JIT_WASM
+  /* The back end declines what it cannot translate yet, after the listing. */
+  if (nbytes < 0)
+    jc_fail(ja_why);
+#endif
   NODEPTR fn = jc_mkjit(code, nbytes, arity, jc_cg.nrefs, jc_cg.refs, orig);
   struct jit_desc *jd = JIT(fn);
   jd->jd_aux2 = (uint16_t)jc_cg.max_push;
@@ -5489,7 +6057,7 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
  * replaced by a call.  A foreign function becomes a reference to its node. */
 
 /* A list of variables. */
-struct jc_vars { struct jc_vars *next; int var; };
+struct jc_vars { struct jc_vars *next; int var; struct jc_pap pap; };   /* pap: see jc_lift_pap */
 
 static bool
 jc_elem(int v, struct jc_vars *vs)
@@ -5504,7 +6072,8 @@ jc_elem(int v, struct jc_vars *vs)
  * and the number of the next one. */
 struct jc_lift { struct jc_env *env; int n; };
 
-static NODEPTR jc_lifted_fun(struct jc_env *base_env, int *next_id, int self, NODEPTR orig, struct jc_exp *expr, int name);
+static NODEPTR jc_lifted_fun(struct jc_env *base_env, int *next_id, int self, NODEPTR orig, struct jc_exp *expr, int name,
+                             const struct jc_pap *paps, int npaps);
 
 /* The free variables of the expression that are in outer, in the order they occur. */
 struct jc_fvs { int *vars; int n, max; struct jc_vars *outer; };
@@ -6244,6 +6813,33 @@ jc_graph(struct jc_env *env, struct jc_exp *e)
 
 static struct jc_exp *jc_lift_nontail(struct jc_lift *st, struct jc_vars *bound, struct jc_exp *e);
 
+/* On WebAssembly, the partial application of a compiled function that exists
+ * now that e is, where the variables bound are in scope; else f is 0.  Its
+ * head can be such a function, or a let or a parameter that is such a
+ * partial application.  See Note [Direct calls at the force of a lazy let]. */
+static struct jc_pap
+jc_lift_pap(struct jc_lift *st, struct jc_vars *bound, struct jc_exp *e)
+{
+  struct jc_pap p = { { 0 }, 0 };
+  int m;
+  struct jc_exp *h = jc_head(e, &m);
+  if (!JC_WASM_BLOCKS || m == 0 || h->kind != JE_VAR)
+    return p;
+  struct jc_vars *b = bound;
+  while (b && b->var != h->var)
+    b = b->next;
+  if (b) {
+    p = b->pap;
+    m += p.n;
+  } else {
+    p.f = jc_known_jit(st->env, h->var);
+  }
+  if (!p.f.node_bits || m >= (int)JIT(p.f)->jd_arity)
+    return (struct jc_pap){ { 0 }, 0 };
+  p.n = m;
+  return p;
+}
+
 /* Make the expression a function of its free variables, and return a call of it.
  * For let v = d in v the function is recursive instead, and v is a call of it. */
 static struct jc_exp *
@@ -6255,8 +6851,16 @@ jc_lift_helper(struct jc_lift *st, struct jc_vars *bound, struct jc_exp *e)
   struct jc_exp *call = jc_app_vars(jc_var(name), fv.vars, fv.n);
   bool rec = e->kind == JE_LETREC;
   struct jc_exp *lifted = jc_lams(fv.vars, fv.n, rec ? jc_subst(e->var, call, e->a) : e);
+  /* The parameters that are partial applications of compiled functions. */
+  struct jc_pap *paps = jc_alloc((size_t)(fv.n + 1) * sizeof(struct jc_pap));
+  for (int i = 0; i < fv.n; i++) {
+    struct jc_vars *b = bound;
+    while (b && b->var != fv.vars[i])
+      b = b->next;
+    paps[i] = b ? b->pap : (struct jc_pap){ { 0 }, 0 };
+  }
   int n = st->n + 1;
-  NODEPTR fun = jc_lifted_fun(st->env, &n, rec ? name : JC_NOVAR, NIL_NODEPTR, lifted, name);
+  NODEPTR fun = jc_lifted_fun(st->env, &n, rec ? name : JC_NOVAR, NIL_NODEPTR, lifted, name, paps, fv.n);
   st->env = jc_bind_ref(st->env, name, fun);
   st->n = n;
   return call;
@@ -6287,8 +6891,8 @@ jc_lift_tail(struct jc_lift *st, struct jc_vars *bound, struct jc_exp *e)
     r->b = e->b ? jc_lift_tail(st, bound, e->b) : 0;
     return r;
   case JE_LET1: {
-    struct jc_vars b = { bound, e->var };
     x = jc_is_join_let(e) ? jc_lift_tail(st, bound, e->a) : jc_lift_nontail(st, bound, e->a);
+    struct jc_vars b = { bound, e->var, jc_lift_pap(st, bound, x) };
     return jc_let(JE_LET1, e->var, x, jc_lift_tail(st, &b, e->b));
   }
   case JE_LAM:
@@ -6442,7 +7046,8 @@ jc_lifted_uses(struct jc_exp *e, int var, bool tail)
  * lifted function.  orig is the node that the function was extracted from;
  * a lifted function has none, and gets a graph here. */
 static NODEPTR
-jc_lifted_fun(struct jc_env *base_env, int *next_id, int self, NODEPTR orig, struct jc_exp *expr, int name)
+jc_lifted_fun(struct jc_env *base_env, int *next_id, int self, NODEPTR orig, struct jc_exp *expr, int name,
+              const struct jc_pap *paps, int npaps)
 {
   struct jc_exp *body;
   int arity = jc_peel_lams(expr, &body);
@@ -6450,7 +7055,7 @@ jc_lifted_fun(struct jc_env *base_env, int *next_id, int self, NODEPTR orig, str
   struct jc_vars *bound = 0;
   for (int i = 0; i < arity; i++) {
     struct jc_vars *b = jc_alloc(sizeof(struct jc_vars));
-    *b = (struct jc_vars){ bound, params[i] };
+    *b = (struct jc_vars){ bound, params[i], i < npaps ? paps[i] : (struct jc_pap){ { 0 }, 0 } };
     bound = b;
   }
   struct jc_lift st = { base_env, *next_id };
@@ -6485,7 +7090,7 @@ jc_lifted_fun(struct jc_env *base_env, int *next_id, int self, NODEPTR orig, str
     orig = jc_graph(st.env, (self != JC_NOVAR && jc_has_fv(expr, self)) ?
                             jc_let(JE_LETREC, self, expr, 0) : expr);
   }
-  NODEPTR fn = jc_fun(st.env, self, expr, orig, name);
+  NODEPTR fn = jc_fun(st.env, self, expr, orig, name, paps, npaps);
   if (!is_NIL(local_stub))
     JIT(local_stub)->jd_refs[0] = JIT(local_stub)->jd_orig = fn;
   return fn;
@@ -6810,13 +7415,13 @@ jc_compile(void)
     if (defs[i].var == self)
       continue;
     int id = 0;
-    NODEPTR fun = jc_lifted_fun(env, &id, defs[i].var, defs[i].orig, defs[i].exp, defs[i].var);
+    NODEPTR fun = jc_lifted_fun(env, &id, defs[i].var, defs[i].orig, defs[i].exp, defs[i].var, 0, 0);
     if (!is_NIL(stubs[i]))
       JIT(stubs[i])->jd_refs[0] = JIT(stubs[i])->jd_orig = fun;
     env = jc_bind_ref(env, defs[i].var, fun);
   }
   int id = 0;
-  NODEPTR res = jc_lifted_fun(env, &id, self, jx[0].orig, e, self);
+  NODEPTR res = jc_lifted_fun(env, &id, self, jx[0].orig, e, self, 0, 0);
   if (!is_NIL(self_stub))
     JIT(self_stub)->jd_refs[0] = JIT(self_stub)->jd_orig = res;
   return res;

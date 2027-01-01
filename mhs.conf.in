@@ -65,6 +65,19 @@ ccflags = "-O3 -sEXPORTED_RUNTIME_METHODS=stringToNewUTF8,UTF8ToString,lengthByt
 cclibs = "-lm"
 conf = "unix"
 
+-- As emscripten, with the JIT for WebAssembly (WANT_JIT_WASM): compile makes a
+-- WebAssembly module, which runs inside JavaScript callbacks.  The loader needs
+-- table growth, the runtime methods that load a module, and a longjmp that
+-- unwinds through the frames of a module that is loaded at run time.  The
+-- longjmp uses the standard form of WebAssembly exceptions, which wasmtime
+-- requires; emcc makes the legacy form by default.
+[emscripten_jit]
+cc = "emcc"
+js = "--pre-js"
+ccflags = "-O3 -DWANT_JIT_WASM=1 -sSUPPORT_LONGJMP=wasm -sWASM_LEGACY_EXCEPTIONS=0 -sALLOW_TABLE_GROWTH -sEXPORTED_RUNTIME_METHODS=stringToNewUTF8,UTF8ToString,lengthBytesUTF8,stringToUTF8,HEAPU8,HEAP32,HEAPF64,addFunction,removeFunction,wasmMemory,wasmTable -sALLOW_MEMORY_GROWTH -sTOTAL_STACK=5MB -sNODERAWFS -sSINGLE_FILE -DUSE_SYSTEM_RAW -sEXIT_RUNTIME -Wno-address-of-packed-member"
+cclibs = "-lm"
+conf = "unix"
+
 -- As above, but generating JavaScript only (no Wasm)
 [emscripten_js]
 cc = "emcc"
@@ -78,6 +91,14 @@ conf = "unix"
 cc = "emcc"
 js = "--pre-js"
 ccflags = "-Oz -sSUPPORT_LONGJMP=wasm -sENVIRONMENT=web -sEXPORTED_RUNTIME_METHODS=stringToNewUTF8,UTF8ToString,lengthBytesUTF8,stringToUTF8,HEAPU8,HEAP32,HEAPF64 -sALLOW_MEMORY_GROWTH -sTOTAL_STACK=5MB -sSINGLE_FILE -DUSE_SYSTEM_RAW -sEXIT_RUNTIME -Wno-address-of-packed-member -DHEAP_CELLS=4000000"
+cclibs = "-lm"
+conf = "unix"
+
+-- As browser, with the JIT for WebAssembly, as emscripten_jit.
+[browser_jit]
+cc = "emcc"
+js = "--pre-js"
+ccflags = "-Oz -DWANT_JIT_WASM=1 -sALLOW_TABLE_GROWTH -sSUPPORT_LONGJMP=wasm -sWASM_LEGACY_EXCEPTIONS=0 -sENVIRONMENT=web -sEXPORTED_RUNTIME_METHODS=stringToNewUTF8,UTF8ToString,lengthBytesUTF8,stringToUTF8,HEAPU8,HEAP32,HEAPF64,addFunction,removeFunction,wasmMemory,wasmTable -sALLOW_MEMORY_GROWTH -sTOTAL_STACK=5MB -sSINGLE_FILE -DUSE_SYSTEM_RAW -sEXIT_RUNTIME -Wno-address-of-packed-member -DHEAP_CELLS=4000000"
 cclibs = "-lm"
 conf = "unix"
 

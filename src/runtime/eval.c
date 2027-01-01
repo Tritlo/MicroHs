@@ -72,11 +72,42 @@ extern char L_jit_resume[];
 #define ASM_EXTERN static
 #endif
 
+/* The JIT for WebAssembly (jit_wasm.c): the JIT front end with a back end that
+ * makes a WebAssembly module, which the C evaluator calls.  Off by default. */
+#if !defined(WANT_JIT_WASM)
+#define WANT_JIT_WASM 0
+#endif
+#if WANT_JIT_WASM && (HAS_ASM || !defined(__EMSCRIPTEN__))
+#error "WANT_JIT_WASM is for the emscripten targets"
+#endif
+#if WANT_JIT_WASM
+/* The most nested calls of compiled code; a deeper D_JIT runs its original graph. */
+#define JIT_WASM_MAX_DEPTH 1000
+/* +RTS -jgc[N]: collections at the stress points of compiled code, to test
+ * that compiled code keeps no node pointer only in a local across a call that
+ * can collect.  A stress point is an allocation slow path of compiled code
+ * (jit_wasm_alloc1), or the entry of a nested evaluation, where the first
+ * allocation after it collects (see Note [Roots of a nested evaluation]).
+ * jit_gc_stress is N (1 for -jgc, 0 for no stress): a collection at every
+ * N-th stress point, which jit_gc_points counts.  With -jgc, the run of free
+ * cells is also empty after each allocation slow path, so that each
+ * allocation of compiled code is a stress point: the strongest form.  A
+ * collection marks all the live data (0.1 ms in JitWasm, 20 ms in
+ * JitWasmAuto), so a test that allocates much uses -jgc31. */
+static int jit_gc_stress;
+static int jit_gc_points;
+
+/* There are no assembly helpers: the back end names a helper by its number. */
+static void * const evala_jit_helpers[13];
+static char L_jit_resume[1];
+#endif
+
 /* Extracting the code of a function from the graph (extract.c), for the JIT,
  * which needs the assembly evaluator, and for the sampler. */
-#define WANT_EXTRACT (HAS_ASM || WANT_SAMPLE)
-/* The JIT compiler (jit.c), behind the compile primitive.  Its code runs in the assembly evaluator. */
-#define WANT_JIT HAS_ASM
+#define WANT_EXTRACT (HAS_ASM || WANT_SAMPLE || WANT_JIT_WASM)
+/* The JIT compiler (jit.c), behind the compile primitive.  Its code runs in the assembly evaluator,
+ * or with WANT_JIT_WASM in the C evaluator. */
+#define WANT_JIT (HAS_ASM || WANT_JIT_WASM)
 
 #if !defined(WANT_ENGINES)
 #define WANT_ENGINES WANT_THREADS
@@ -1946,6 +1977,15 @@ struct engine {
   int             main_started;     /* set when main has started (mhs_main_body) */
   int             main_finished;    /* set when the main thread has finished */
   int             in_js_callback;   /* non-zero while a JavaScript callback runs Haskell */
+#if WANT_JIT_WASM
+  int             jit_depth;        /* the nesting of calls of compiled code, see Note [The WebAssembly JIT] */
+  counter_t       num_jit_calls;    /* the calls of compiled code */
+  counter_t       num_jit_orig;     /* the D_JIT nodes that ran their original graph */
+  counter_t       num_jit_evals;    /* nested evaluations from compiled code (jit_wasm_eval) */
+  counter_t       num_jit_allocs;   /* allocation slow paths of compiled code (jit_wasm_alloc1) */
+  counter_t       num_jit_compiles; /* compilations that compile asked for (T_COMPILE) */
+  counter_t       num_jit_declined; /* those that returned the original node: nothing compiled */
+#endif
   int             js_in_event_loop; /* set while mhs_js_run_threads() runs the threads */
 #endif
 
@@ -2517,6 +2557,132 @@ new_jit(struct engine *eng, const void *code, size_t bytes, uint32_t arity,
 {
   return new_jit_raw(eng, code, bytes, arity, refs ? refs->size : 0, refs ? refs->array : NULL, orig);
 }
+#elif WANT_JIT_WASM
+/* Note [The loader of a WebAssembly JIT module]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The code of a compiled function is one WebAssembly module, which jit_wasm.c
+makes.  The loader (jit_wasm_load) has this contract.  The JavaScript below
+is one implementation of it.  A host without JavaScript, for example
+wasmtime, implements the same contract as a host function.
+
+Input: the bytes of one module, and the table indices of the helpers, in the
+order h0, h1, h2 (jit_wasm_eval, jit_wasm_alloc1, jit_wasm_raise).
+
+Imports: a module imports only from "env".  Each import resolves so:
+  * env.memory: the memory of the runtime.
+  * env.h<k>, for k less than the number of helpers: the function at the
+    table index of helper k.
+  * env.t<i>, where i is decimal digits: the function at index i of the
+    table of the runtime.  That is a C function that compiled code calls
+    directly, or the f of a compiled function that it tail-calls (Note [Tail
+    calls of compiled code] in jit_wasm.c).  The slot must not be empty.
+Any other import, or an import that does not resolve, rejects the module.
+
+Export: one function f, (eng, node, base) -> node, all i32 (see jit_wasm.c).
+
+Result: the index of a new slot of the table that holds f, or -1 when the
+module is rejected: the engine does not compile it, the instantiation fails,
+or an import does not resolve.  The loader writes the reason to the console.
+new_jit_raw_try counts a rejected module (jit_wasm_rejected, +RTS -v), and
+the function stays its original graph.
+
+The table: the loader gets a free slot from the runtime (addFunction; the
+table grows when necessary, -sALLOW_TABLE_GROWTH), and it writes f only into
+that slot.  Without -sALLOW_TABLE_GROWTH the runtime links, but the first
+module is rejected ("WebAssembly.Table.grow(): failed to grow table by 1").
+The D_JIT descriptor owns the slot (jd_code).  On wasm32 a C function
+pointer is an index of the table, so the evaluator calls jd_code as a C
+function.  When the collector frees the descriptor, jit_code_free gives the
+slot back (removeFunction), and a later module can get it.  The slots of the
+helpers and of the C functions do not change while the runtime runs.
+
+The loader compiles synchronously.  Chromium permits a synchronous compile
+on the main thread up to 8 MB; a module is much smaller. */
+static tag_t jit_wasm_eval(struct engine *eng, tag_t n);
+static tag_t jit_wasm_alloc1(struct engine *eng, tag_t r0);
+static void jit_wasm_raise(struct engine *eng, int exn);
+counter_t jit_wasm_declined(const char **why);   /* jit.c */
+static counter_t jit_wasm_modules;      /* the modules loaded */
+static counter_t jit_wasm_rejected;     /* the modules that the loader rejected */
+
+EM_JS(int, jit_wasm_load, (const uint8_t *bytes, int len, const int *helpers, int nhelpers), {
+  var r = -1;
+  try {
+    var mod = new WebAssembly.Module(HEAPU8.subarray(bytes, bytes + len));
+    /* See Note [The loader of a WebAssembly JIT module]. */
+    var env = {};
+    WebAssembly.Module.imports(mod).forEach(function(im) {
+      var m;
+      if (im.module === "env" && im.name === "memory")
+        env.memory = Module.wasmMemory;
+      else if (im.module === "env" && (m = /^h([0-9]+)$/.exec(im.name)) && +m[1] < nhelpers)
+        env[im.name] = Module.wasmTable.get(HEAP32[(helpers >> 2) + +m[1]]);
+      else if (im.module === "env" && (m = /^t([0-9]+)$/.exec(im.name)) && Module.wasmTable.get(+m[1]))
+        env[im.name] = Module.wasmTable.get(+m[1]);
+      else
+        throw new Error("unknown import " + im.module + "." + im.name);
+    });
+    var inst = new WebAssembly.Instance(mod, { env: env });
+    r = Module.addFunction(inst.exports.f);
+  } catch (e) {
+    console.error("mhs: JIT module rejected: " + e);
+  }
+  return r;
+});
+EM_JS(void, jit_wasm_unload, (int idx), { Module.removeFunction(idx); });
+
+static void
+jit_code_finish_write(struct engine *eng)
+{
+  (void)eng;
+}
+
+static void
+jit_code_free(struct engine *eng, void *code)
+{
+  (void)eng;
+  jit_wasm_unload((int)(intptr_t)code);
+}
+
+static struct jit_desc *
+new_jit_raw_try(struct engine *eng, const void *code, size_t bytes, uint32_t arity,
+                size_t nrefs, const NODEPTR *refs, NODEPTR orig, bool batch_write, const char **errp)
+{
+  (void)batch_write;
+  static const int helpers[] = {
+    (int)(intptr_t)jit_wasm_eval, (int)(intptr_t)jit_wasm_alloc1, (int)(intptr_t)jit_wasm_raise,
+  };
+  struct jit_desc *jd = MALLOC(sizeof(struct jit_desc) + nrefs * sizeof(NODEPTR));
+  if (!jd) {
+    if (errp) *errp = "Out of memory";
+    return NULL;
+  }
+  int idx = jit_wasm_load(code, (int)bytes, helpers, (int)(sizeof helpers / sizeof helpers[0]));
+  if (idx <= 0) {
+    jit_wasm_rejected++;
+    FREE(jd);
+    if (errp) *errp = "WebAssembly module rejected";
+    return NULL;
+  }
+  jit_wasm_modules++;
+  jd->jd_code = (void *)(intptr_t)idx;
+  jd->jd_size = bytes;
+  jd->jd_marked = 0;
+  jd->jd_arity = arity;
+  jd->jd_nrefs = (uint32_t)nrefs;
+  jd->jd_orig = orig;
+  jd->jd_aux = NULL;
+  jd->jd_aux1 = 0;
+  jd->jd_aux2 = 0;
+  jd->jd_aux3 = 0;
+  for (size_t i = 0; i < nrefs; i++)
+    jd->jd_refs[i] = refs[i];
+  jd->jd_next = eng->all_jits;
+  eng->all_jits = jd;
+  eng->num_jit_funs++;
+  eng->jit_code_bytes += bytes;
+  return jd;
+}
 #endif
 
 /*****************************************************************************/
@@ -2589,6 +2755,9 @@ struct handler {
   jmp_buf           hdl_buf;    /* env storage */
   struct handler   *hdl_old;    /* old handler */
   struct jit_frame *hdl_jf;     /* jit_frame_top when handler was installed */
+#if WANT_JIT_WASM
+  int               hdl_jdepth; /* jit_depth when handler was installed */
+#endif
   NODEPTR           hdl_exn;    /* used temporarily to pass the exception value */
 };
 
@@ -4940,7 +5109,11 @@ sample_hot(struct engine *eng, struct sample_entry *e)
 {
   eng->num_samples_hot++;
 #if WANT_JIT
-  if (jit_auto)
+  /* Version 1 of the WebAssembly JIT compiles only at an explicit compile:
+   * outside a callback compiled code does not run, so its original graph
+   * stays hot, and +RTS -j would compile it again and again.  The test must
+   * stay a compile-time one: see Note [What stays out of evali]. */
+  if (jit_auto && !WANT_JIT_WASM)
     jit_hot(eng, e);
 #else
   (void)e;
@@ -7945,7 +8118,7 @@ gc(struct engine *eng)
     } else {
       *jdp = jd->jd_next;
       if (jd->jd_size > 0) {
-#if HAS_ASM
+#if HAS_ASM || WANT_JIT_WASM
         jit_code_free(eng, jd->jd_code);
 #endif
         FREE(jd->jd_aux);
@@ -10652,10 +10825,16 @@ rnf_rec(struct engine *eng, bits_t *done, NODEPTR n)
     NODEPTR *stk = eng->stack_ptr;
     struct handler *ohdl = eng->cur_handler;
     struct jit_frame *ojf = eng->jit_frame_top;
+#if WANT_JIT_WASM
+    int ojdepth = eng->jit_depth;
+#endif
     eng->rnf_jf = ojf;
     if (MHS_SETJMP(eng->rnf_skip)) {
       eng->stack_ptr = stk;
       eng->jit_frame_top = ojf;
+#if WANT_JIT_WASM
+      eng->jit_depth = ojdepth;
+#endif
       while (eng->cur_handler != ohdl) {
         struct handler *h = eng->cur_handler;
         eng->cur_handler = h->hdl_old;
@@ -10728,6 +10907,165 @@ arity_virt(struct engine *eng, NODEPTR h)
 #if WANT_JIT
 #include "jit.c"
 #endif  /* WANT_JIT */
+
+#if WANT_JIT_WASM
+/*****************************************************************************/
+/* The helpers, which a module imports.  Compiled code writes its state (the
+ * stack pointer, the slice, and the run of free cells) to eng before it calls
+ * one, and reads it again after the call.  evali does not call them: see
+ * Note [What stays out of evali]. */
+
+/* Note [Roots of a nested evaluation]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Compiled code calls jit_wasm_eval with the operand in R0.  The operand can be
+a new node, and then only R0 refers to it.  A collection frees a node that no
+root refers to.  So the operand must be a root at the first point where a
+collection can occur.
+
+jit_wasm_eval allocates no cells.  A collection can occur only in the code
+that it calls: compiled code, or evali.
+  * Before it calls compiled code, it pushes the spine of the operand.  The
+    root of that spine is the operand, or the target of its indirections.
+    After the call, the result is again in a local until the next push or
+    call, and nothing allocates between them.
+  * evali gets the operand, or the bottom entry of this frame, as its
+    argument.  evali pushes an application before it allocates, and
+    slice_end pushes its node before it can collect.  After evali returns,
+    nothing allocates.
+  * A value, a constructor, a function, or a partial application returns
+    without an allocation.  Compiled code then has it in R0 again.
+
++RTS -jgc tests this argument.  At the entry of jit_wasm_eval it empties the
+run of free cells and sets the free floor, as ext_alloc_add does.  So the
+first allocation after the entry collects, wherever it occurs: in evali, in
+a C primitive, or in compiled code (jit_wasm_alloc1).  An operand that is not
+a root at that point is freed and its cell is used again.  With -jgcN this
+occurs at every N-th stress point (see jit_gc_stress). */
+
+/* A stress point of +RTS -jgc[N]: true at every N-th one. */
+static bool
+jit_gc_point(struct engine *eng)
+{
+  if (!jit_gc_stress || eng->gc_depth || ++jit_gc_points < jit_gc_stress)
+    return false;
+  jit_gc_points = 0;
+  return true;
+}
+
+/* JH_JIT_EVALA: evaluate n.  As L_evala does, return the head of the spine of
+ * the value, with the spine pushed: a constructor with fields, or a partial
+ * application, is its head, and its applications are on the stack.
+ *
+ * The fast path does not enter evali when the head of the spine is compiled
+ * code: it pushes the spine and calls the code directly, again while the
+ * result is such an application, as the D_JIT case of evali does.  So it
+ * repeats the rules of that case: the scope (a callback), the depth guard,
+ * the arity, the count of a reduction, and the counters.  A node that is
+ * already a value, a constructor without fields, or a function returns at
+ * once.  Everything else goes to evali, with the root of the spine, which is
+ * the bottom entry of this frame. */
+static tag_t
+jit_wasm_eval(struct engine *eng, tag_t t)
+{
+  NODEPTR n;
+  n.node_bits = t;
+  eng->num_jit_evals++;
+  if (jit_gc_point(eng)) {
+    /* The first allocation collects, see Note [Roots of a nested evaluation]. */
+    eng->bump_ptr = eng->bump_end = 0;
+    eng->gc_free_floor = eng->params.heap_size + 1;
+  }
+  NODEPTR *base = eng->stack_ptr;   /* the frame of this evaluation */
+  for (;;) {
+    /* Push the spine of n; n is then its head. */
+    for (;;) {
+      if (is_VIRT(n))
+        break;
+      NODEPTR f = FUN(n);
+      if (is_AP(f)) {
+        PUSH(n);
+        n = f;
+      } else if (f.node_bits == MK_DATA_TAG(D_IND)) {
+        n = ARG(n);
+      } else {
+        break;
+      }
+    }
+    bool spine = eng->stack_ptr != base;
+    if (is_VIRT(n)) {
+      if (!spine && get_VIRT_TAG(n) == V_CONSTR)
+        return n.node_bits;     /* a constructor without fields */
+      break;
+    }
+    NODEPTR f = FUN(n);
+    if (f.node_bits > MK_DATA_TAG(D_JIT) ||
+        (f.node_bits >= MK_DATA_TAG(D_INT) && f.node_bits <= MK_DATA_TAG(D_WEAK))) {
+      if (spine)
+        break;
+      return n.node_bits;       /* a compact constructor, or a value */
+    }
+    if (f.node_bits != MK_DATA_TAG(D_JIT))
+      break;
+    struct jit_desc *jd = JIT(n);
+    if (STACK_ABOVE(base) < (stackptr_t)jd->jd_arity)
+      return n.node_bits;       /* a partial application, with its spine */
+    if (!eng->in_js_callback || eng->jit_depth >= JIT_WASM_MAX_DEPTH || eng->glob_slice <= 1)
+      break;                    /* evali: the original graph, or the end of the slice */
+    eng->glob_slice--;          /* top counts a reduction for each entry */
+    eng->num_jit_calls++;
+    eng->jit_depth++;
+    n.node_bits = ((tag_t (*)(struct engine *, tag_t, NODEPTR *))jd->jd_code)(eng, n.node_bits, base);
+    eng->jit_depth--;
+  }
+  /* The slow path: evali, from the root of what is pushed. */
+  if (eng->stack_ptr != base) {
+    n = base[-1];
+    eng->stack_ptr = base;
+  }
+  n = evali(eng, n);
+  for (;;) {
+    if (is_VIRT(n))
+      break;
+    NODEPTR f = FUN(n);
+    if (is_AP(f)) {
+      PUSH(n);
+      n = f;
+    } else if (f.node_bits == MK_DATA_TAG(D_IND)) {
+      n = ARG(n);
+    } else {
+      break;
+    }
+  }
+  return n.node_bits;
+}
+
+/* JH_ALLOC1_SLOW: a new cell, when the run of free cells is used up.  It can
+ * collect garbage.  r0 is the register R0, which the native helper keeps. */
+static tag_t
+jit_wasm_alloc1(struct engine *eng, tag_t r0)
+{
+  (void)r0;
+  eng->num_jit_allocs++;
+  if (jit_gc_point(eng) || eng->num_free <= 1 || (!eng->gc_depth && eng->num_free < eng->gc_free_floor)) {
+    eng->bump_ptr = eng->bump_end = 0;
+    gc_for(eng, 1);
+  }
+  bump_refill_body(eng);
+  tag_t r = (tag_t)(uintptr_t)eng->bump_ptr++;
+  if (jit_gc_stress == 1)
+    eng->bump_end = eng->bump_ptr;   /* -jgc: the next allocation of compiled code also takes the slow path */
+  return r;
+}
+
+/* JH_STACKERR (0), JH_DIV0 (1), JH_OVF (2): raise the exception. */
+static void
+jit_wasm_raise(struct engine *eng, int k)
+{
+  if (k == 0)
+    stackerr();
+  raise_rts(eng, k == 1 ? exn_dividebyzero : exn_overflow);
+}
+#endif  /* WANT_JIT_WASM */
 
 #if WANT_JIT && WANT_SAMPLE
 /*
@@ -13155,12 +13493,18 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       struct handler *h = mmalloc(sizeof *h);
       h->hdl_old = eng->cur_handler;
       h->hdl_jf = eng->jit_frame_top;
+#if WANT_JIT_WASM
+      h->hdl_jdepth = eng->jit_depth;
+#endif
       eng->cur_handler = h;
       NODEPTR *ostack = eng->stack_ptr;      /* old stack pointer */
       if (MHS_SETJMP(h->hdl_buf)) {
         /* An exception occurred: */
         eng->stack_ptr = ostack;
         eng->jit_frame_top = h->hdl_jf;
+#if WANT_JIT_WASM
+        eng->jit_depth = h->hdl_jdepth;
+#endif
         NODEPTR exn = h->hdl_exn;       /* exception value */
         eng->cur_handler = h->hdl_old;       /* reset handler */
         FREE(h);
@@ -13226,6 +13570,14 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       x = STKARG(1);
       if (JC_MAX_NODES < eng->num_free)
         x = jit_compile(eng, x, dbg);
+#if WANT_JIT_WASM
+      /* A compilation that returns the original node compiled nothing (the
+       * back end declined, or the loader rejected the module), and the
+       * function runs interpreted.  Count it, so that a test sees it. */
+      eng->num_jit_compiles++;
+      if (eq_NODEPTR(x, STKARG(1)))
+        eng->num_jit_declined++;
+#endif
       POPN(2);
       GOIND(x);
     }
@@ -14057,6 +14409,29 @@ static struct prim_res (* const volatile evalprimret_p)(struct engine *, NODEPTR
 #undef REG
 #define REG(f) f
 
+/* Note [What stays out of evali]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+evali is the loop of the interpreter.  Code that the loop never runs can
+still make it slower: V8 compiles evali as one function, and more code and
+more locals in it give slower code for all of it.  With WANT_JIT_WASM the
+D_JIT case is small (the scope test, the call of jd_code, and the counters),
+and these stay out of evali:
+  * jit_hot, the compile of +RTS -j.  evali calls slice_end at the end of a
+    slice, and slice_end, sample_node and sample_hot are inlined into it.
+    sample_hot calls jit_hot only when WANT_JIT_WASM is 0, and the test is at
+    compile time, so the code of jit_hot is not in evali.
+  * the helpers of compiled code (jit_wasm_eval, jit_wasm_alloc1,
+    jit_wasm_raise).  Compiled code calls them through the table, and evali
+    does not call them.
+When the code of jit_hot was in evali, evali in the browser_jit binary had
+8,779 bytes and 19 locals, against 8,313 and 17 without WANT_JIT_WASM, and
+with nothing compiled the interpreter was 3 to 10 % slower in Chromium (in
+three programs of a benchmark, nfib among them).  Without it, evali
+has 8,357 bytes and 17 locals, and the interpreter runs at the speed of a
+build without WANT_JIT_WASM.  After a change that can reach evali, check the
+size and the locals of evali in a browser_jit build with -optc
+--profiling-funcs. */
+
 /* Evaluate a node, returns when the node is in WHNF. */
 NODEPTR
 evali(struct engine *eng, NODEPTR an)
@@ -14229,7 +14604,32 @@ evali(struct engine *eng, NODEPTR an)
   case D_THID:   RET;
   case D_MVAR:   RET;
   case D_WEAK:   RET;
-  case D_JIT:    ERR("D_JIT in C eval");
+  case D_JIT:
+#if WANT_JIT_WASM
+    {
+      /* See Note [The WebAssembly JIT] in jit_wasm.c, and keep this case
+       * small: see Note [What stays out of evali]. */
+      struct jit_desc *jd = JIT(n);
+      if (STACK_ABOVE(stk) < (stackptr_t)jd->jd_arity)
+        RET;                    /* a partial application */
+      if (!eng->in_js_callback || eng->jit_depth >= JIT_WASM_MAX_DEPTH) {
+        eng->num_jit_orig++;
+        /* Outside the scope: the original graph.  A stub of a mutually
+         * recursive group (jc_mkstub) has none; it forwards to reference 0. */
+        n = is_NIL(jd->jd_orig) ? jd->jd_refs[0] : jd->jd_orig;
+        goto top;
+      }
+      eng->num_jit_calls++;
+      eng->jit_depth++;
+      EV_SAVE();
+      n.node_bits = ((tag_t (*)(struct engine *, tag_t, NODEPTR *))jd->jd_code)(eng, n.node_bits, stk);
+      EV_LOAD();
+      eng->jit_depth--;
+      goto top;
+    }
+#else
+    ERR("D_JIT in C eval");
+#endif
   case D_BADDYN: ERR1("FFI unknown %s", CSTR(n));
 
   /*
@@ -14244,7 +14644,9 @@ evali(struct engine *eng, NODEPTR an)
   case T_A:                CHKARG2; GOIND(y);                                             /* A x y = *y */
   case T_U:                CHKARG2; GOAP(y, x);                                           /* U x y = y x */
   case T_I:                CHKARG1; GOIND(x);                                             /* I x = *x */
+#if !WANT_JIT  /* else evalprimop compiles */
   case T_COMPILE:          CHKARG2; GOIND(y);                                             /* compile d x = *x */
+#endif
   case T_Y:                CHKARG1; GOAP(x, n);                                           /* n@(Y x) = x n */
   case T_B:    { struct node *p0; CHECK(3); ALLOC1(p0); POPARG3; GOAP(x, mk_ap_node(p0, y, z)); }                              /* B x y z = x (y z) */
   /* Under-applied B' x y = B (x y) and Z x y = K (x y) rarely occur during
@@ -15914,6 +16316,14 @@ decode_args(int argc, char **argv, struct engine_params *params, struct main_fla
           }
         }
 #endif  /* WANT_JIT */
+#if WANT_JIT_WASM
+        else if (strncmp(p, "-jgc", 4) == 0) {
+          char *q = &p[4];
+          jit_gc_stress = *q ? (int)strtol(q, &q, 10) : 1;
+          if (*q || jit_gc_stress < 1)
+            FATAL("Usage: -jgc[N]");
+        }
+#endif
 #if WANT_SAMPLE
         else if (strcmp(p, "-nj") == 0) {
           jit_auto = 0;
@@ -16035,6 +16445,26 @@ print_stats(struct engine *eng, size_t file_size, heapoffs_t start_size, counter
         (double)eng->gc_mark_time / 1000,
         (double)eng->gc_scan_time / 1000);
 #if WANT_JIT
+#if WANT_JIT_WASM
+  PRINT("%"PCOMMA"15"PRIcounter" calls of compiled code (%"PCOMMA""PRIcounter" original graphs, %"PCOMMA""PRIcounter" modules loaded)\n",
+        eng->num_jit_calls, eng->num_jit_orig, jit_wasm_modules);
+  {
+    char stress[32] = "";
+    if (jit_gc_stress > 1)
+      snprintf(stress, sizeof stress, ", +RTS -jgc%d", jit_gc_stress);
+    PRINT("%"PCOMMA"15"PRIcounter" nested evaluations of compiled code (%"PCOMMA""PRIcounter" allocation slow paths%s)\n",
+          eng->num_jit_evals, eng->num_jit_allocs, jit_gc_stress == 1 ? ", each with a collection" : stress);
+  }
+  PRINT("%"PCOMMA"15"PRIcounter" compilations declined (of %"PCOMMA""PRIcounter" that compile asked for)\n",
+        eng->num_jit_declined, eng->num_jit_compiles);
+  {
+    const char *why = NULL;
+    counter_t kept = jit_wasm_declined(&why);
+    PRINT("%"PCOMMA"15"PRIcounter" functions kept as their graph%s%s%s\n", kept,
+          kept && why ? " (the last: " : "", kept && why ? why : "", kept && why ? ")" : "");
+  }
+  PRINT("%"PCOMMA"15"PRIcounter" modules rejected at load\n", jit_wasm_rejected);
+#endif
   PRINT("%15.2fs jit compiler expired time = %3.1f%%\n",
         (double)eng->jit_micros / 1e6,
         eng->run_time ? (double)eng->jit_micros / 1e3 / (double)eng->run_time * 100 : 0.0);
