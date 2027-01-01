@@ -6485,6 +6485,20 @@ gc_skip_ind(NODEPTR n)
   return n;
 }
 
+#if WANT_JIT
+/* The original graph of a compiled function, for the reductions of the
+ * collector and for the JIT front end (jit.c), so also without GCRED. */
+static INLINE NODEPTR
+gc_skip_jit(NODEPTR p)
+{
+  for (int i = 0; i < 4 && p.node_bits && !is_VIRT(p) &&
+                  FUN(p).node_bits == MK_DATA_TAG(D_JIT) &&
+                  JIT(p)->jd_arity > 0 && !is_NIL(JIT(p)->jd_orig); i++)
+    p = gc_skip_ind(JIT(p)->jd_orig);
+  return p;
+}
+#endif
+
 #if GCRED
 static INLINE void
 gc_post_enqueue(struct engine *eng, NODEPTR n)
@@ -6499,18 +6513,6 @@ gc_post_enqueue(struct engine *eng, NODEPTR n)
 #define GC_SEL_MAX_FIELDS 16
 #define GC_SEL_MAX_ARMS   16
 #define GC_SEL_MAX_STEPS  8
-
-#if WANT_JIT
-static INLINE NODEPTR
-gc_skip_jit(NODEPTR p)
-{
-  for (int i = 0; i < 4 && p.node_bits && !is_VIRT(p) &&
-                  FUN(p).node_bits == MK_DATA_TAG(D_JIT) &&
-                  JIT(p)->jd_arity > 0 && !is_NIL(JIT(p)->jd_orig); i++)
-    p = gc_skip_ind(JIT(p)->jd_orig);
-  return p;
-}
-#endif
 
 /* Unpack a saturated constructor (virtual C_k_0, COMPACT2 C_0_2/C_1_2, or AP
  * spine headed by V_CONSTR with exact arity <= max_fields).  Read-only. */
