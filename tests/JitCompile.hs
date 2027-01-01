@@ -11,7 +11,7 @@ import Data.Word
 import Foreign.Marshal.Array
 import Foreign.Ptr
 import Control.Concurrent(forkIO, killThread, threadDelay)
-import Control.Exception(ArithException, evaluate, try)
+import Control.Exception(ArithException, SomeException, evaluate, try)
 import Control.Monad(void)
 import Mhs.Compile
 import System.Directory(removeFile)
@@ -687,6 +687,83 @@ testSubtract = do
         , [ cRW64 x y | x <- w64s, y <- w64s ] == [ subRW64 x y | x <- w64s, y <- w64s ]
         , cLoop 100000 0 == subLoop 100000 0 )
 
+-- Speculative values (Note [Speculative values] in jit.c): a lazy let, and an
+-- argument of a call, of total arithmetic or a compare on parameters.  With
+-- values as operands the code computes it at once; with thunks it builds the
+-- graph.  Compiled code must raise exactly where the interpreter does.  The
+-- probes bind an operand that is an error, or that does not end (spinD), in
+-- a let that is never forced: if the code evaluated it, the probe would raise
+-- or not end.
+specLet :: Double -> Double -> Double
+specLet x y =
+  let s = x + y * 2
+      c = x > y
+  in  if y > 100 then 0 else if c then s else s + 1
+
+specArg :: Double -> Double -> Double
+specArg x y = doubling (x * y + 1) (2 :: Int)
+
+specLetArg :: Double -> Double -> Double
+specLetArg x y = let t = doubling (x - y) (1 :: Int) in if x > 2 then t + 1 else 0
+
+doubling :: Double -> Int -> Double
+doubling d n = if n == 0 then d else doubling (d * 2) (n - 1)
+
+specOnePath :: Double -> Double -> Double
+specOnePath x y =
+  let s = x * y
+  in  if y > 0 then x `seq` s else 7
+
+specDiv :: Int -> Int -> Int
+specDiv x y =
+  let q = x `quot` y
+      r = x `rem` y
+  in  if y == 0 then 1 else q + r
+
+specNest :: Double -> Double -> Double
+specNest x y =
+  let a = x + 1
+      b = a * y
+      c = b > x
+  in  if y > 100 then 0 else if c then b else a
+
+-- An operand that does not end when it is evaluated.
+spinD :: Double
+spinD = spinD + 1
+
+-- The value, or the name of the exception.
+tryValue :: Show a => a -> IO String
+tryValue v = do
+  r <- try (evaluate v)
+  return (either (\ e -> "<" ++ takeWhile (/= ':') (show (e :: SomeException)) ++ ">") show r)
+
+testSpec :: IO ()
+testSpec = do
+  let ps = [(1, 2), (3, 2), (1, 200), (3, 0.5)] :: [(Double, Double)]
+      vals f = [ f x y | (x, y) <- ps ]
+      thunks f = [ f (x + 0.5) (y + 0.5) | (x, y) <- ps ]   -- the arguments are thunks
+      probes sD sO sDiv sN =
+        [ tryValue (sD undefined 200), tryValue (sD (error "boom") 200), tryValue (sD spinD 200)
+        , tryValue (sD 1 undefined)
+        , tryValue (sO undefined (-1)), tryValue (sO undefined 0), tryValue (sO 2 3)
+        , tryValue (fromIntegral (sDiv 5 0)), tryValue (fromIntegral (sDiv 7 2))
+        , tryValue (sN undefined 200), tryValue (sN spinD 200), tryValue (sN 1 2), tryValue (sN 3 0.5) ]
+  print (vals specLet, vals specArg, vals specLetArg)
+  rs <- sequence (probes specLet specOnePath specDiv specNest)
+  print rs
+  cLet <- compileIO specLet
+  cArg <- compileIO specArg
+  cLetArg <- compileIO specLetArg
+  cOne <- compileIO specOnePath
+  cDiv <- compileIO specDiv
+  cNest <- compileIO specNest
+  print ( vals cLet == vals specLet, thunks cLet == thunks specLet
+        , vals cArg == vals specArg, thunks cArg == thunks specArg
+        , vals cLetArg == vals specLetArg, thunks cLetArg == thunks specLetArg
+        , thunks cNest == thunks specNest )
+  cs <- sequence (probes cLet cOne cDiv cNest)
+  print (cs == rs)
+
 testArrAndCase :: IO ()
 testArrAndCase = do
   a1 <- primArrAlloc 8 (1 :: Int)
@@ -916,6 +993,8 @@ main = do
   testArrAndCase
   -- subtract and its variants in compiled code.
   testSubtract
+  -- Speculative values: lazy lets of total arithmetic computed at once.
+  testSpec
   -- A compiled loop is preempted.
   spin' <- compileIO spinTo
   tid <- forkIO (void (evaluate (spin' (-1) 0)))
