@@ -402,6 +402,43 @@ checkThrows = do
 declOne :: IOArray Int -> Int -> Int
 declOne a n = unsafePerformIO (fill n >> primArrRead a n) + n
   where fill k = if k < 0 then return () else primArrWrite a k (k * k) >> fill (k - 1)
+-- Direct calls of the function itself (Note [Direct calls of compiled code]
+-- in jit_wasm.c).  deepRec crosses the depth guard: 1,000 levels run
+-- compiled, the level after them runs its original graph through the helper,
+-- and the value comes back through all of them.  testwasmjitsem counts its
+-- original graph.
+deepRec :: Int -> Int
+deepRec n = if n == 0 then 7 else n `rem` 5 + deepRec (n - 1)
+
+-- deepThrow raises at the bottom of 900 direct calls of itself; the handler
+-- outside catches it.  A second run, and then deepRec 999, which runs with
+-- no original graph, show that the stack pointer and jit_depth are right
+-- after the unwind (a depth left too high would reach the guard early, and
+-- testwasmjitsem would count more original graphs).
+deepThrow :: Int -> Int
+deepThrow n = if n == 0 then error "bottom" else n `rem` 3 + deepThrow (n - 1)
+checkDeepThrow :: IO (IO ())
+checkDeepThrow = do
+  let run f g = do
+        a <- tryShow (f 900)
+        b <- tryShow (f 900)
+        c <- tryShow (g 999)
+        return (unwords [a, b, c])
+  r <- run deepThrow deepRec
+  let f = compile deepThrow
+      g = compile deepRec
+  return $ do
+    c <- run f g
+    putStrLn $ "deepThrow: " ++ r ++ (if c == r then "" else "  compiled: " ++ c)
+
+-- The argument of a direct call of itself is a thunk that the callee
+-- evaluates with the helper, and the evaluation allocates; under +RTS -jgc
+-- it collects in the middle of the direct calls.
+argRec :: Int -> Int
+argRec n = if n <= 0 then 0 else 1 + argRec (predAlloc n)
+predAlloc :: Int -> Int
+predAlloc n = length (replicate (n - 1) ())
+
 checkDecl :: IO (IO ())
 checkDecl = do
   a <- primArrAlloc 8 (0 :: Int)
@@ -494,6 +531,9 @@ main = do
     , check "evenSum" evenSum [0, 10, 20]
     , checkThrows
     , check "sumRec after throws" sumRec [10, 500]
+    , check "deepRec" deepRec [5000]
+    , checkDeepThrow
+    , check "argRec" argRec [60]
     , checkDecl
     , check2 "ccall" ccall [(3, 4), (1, 1)]
     , check "ccallF" ccallF [0.5]

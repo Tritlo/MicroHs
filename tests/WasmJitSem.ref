@@ -73,6 +73,9 @@ sumRec: 55 4501500
 evenSum: 0 1786 545640
 throwAt: 1500 caught
 sumRec after throws: 55 125250
+deepRec: 10007
+deepThrow: <error: bottom> <error: bottom> 2007
+argRec: 60
 declOne: 30
 ccall: 5.927295218001612 2.199611725770543
 ccallF: 1.4794255
