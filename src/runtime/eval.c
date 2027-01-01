@@ -83,11 +83,20 @@ extern char L_jit_resume[];
 #if WANT_JIT_WASM
 /* The most nested calls of compiled code; a deeper D_JIT runs its original graph. */
 #define JIT_WASM_MAX_DEPTH 1000
-/* +RTS -jgc: a collection at each allocation slow path of compiled code, and
- * at the first allocation of each nested evaluation, to test that compiled
- * code keeps no node pointer only in a local across a call that can collect.
- * See Note [Roots of a nested evaluation]. */
+/* +RTS -jgc[N]: collections at the stress points of compiled code, to test
+ * that compiled code keeps no node pointer only in a local across a call that
+ * can collect.  A stress point is an allocation slow path of compiled code
+ * (jit_wasm_alloc1), or the entry of a nested evaluation, where the first
+ * allocation after it collects (see Note [Roots of a nested evaluation]).
+ * jit_gc_stress is N (1 for -jgc, 0 for no stress): a collection at every
+ * N-th stress point, which jit_gc_points counts.  With -jgc, the run of free
+ * cells is also empty after each allocation slow path, so that each
+ * allocation of compiled code is a stress point: the strongest form.  A
+ * collection marks all the live data (0.1 ms in JitWasm, 20 ms in
+ * JitWasmAuto), so a test that allocates much uses -jgc31. */
 static int jit_gc_stress;
+static int jit_gc_points;
+
 /* There are no assembly helpers: the back end names a helper by its number. */
 static void * const evala_jit_helpers[13];
 static char L_jit_resume[1];
@@ -10926,7 +10935,18 @@ that it calls: compiled code, or evali.
 run of free cells and sets the free floor, as ext_alloc_add does.  So the
 first allocation after the entry collects, wherever it occurs: in evali, in
 a C primitive, or in compiled code (jit_wasm_alloc1).  An operand that is not
-a root at that point is freed and its cell is used again. */
+a root at that point is freed and its cell is used again.  With -jgcN this
+occurs at every N-th stress point (see jit_gc_stress). */
+
+/* A stress point of +RTS -jgc[N]: true at every N-th one. */
+static bool
+jit_gc_point(struct engine *eng)
+{
+  if (!jit_gc_stress || eng->gc_depth || ++jit_gc_points < jit_gc_stress)
+    return false;
+  jit_gc_points = 0;
+  return true;
+}
 
 /* JH_JIT_EVALA: evaluate n.  As L_evala does, return the head of the spine of
  * the value, with the spine pushed: a constructor with fields, or a partial
@@ -10946,7 +10966,7 @@ jit_wasm_eval(struct engine *eng, tag_t t)
   NODEPTR n;
   n.node_bits = t;
   eng->num_jit_evals++;
-  if (jit_gc_stress && !eng->gc_depth) {
+  if (jit_gc_point(eng)) {
     /* The first allocation collects, see Note [Roots of a nested evaluation]. */
     eng->bump_ptr = eng->bump_end = 0;
     eng->gc_free_floor = eng->params.heap_size + 1;
@@ -11022,14 +11042,14 @@ jit_wasm_alloc1(struct engine *eng, tag_t r0)
 {
   (void)r0;
   eng->num_jit_allocs++;
-  if (jit_gc_stress || eng->num_free <= 1 || (!eng->gc_depth && eng->num_free < eng->gc_free_floor)) {
+  if (jit_gc_point(eng) || eng->num_free <= 1 || (!eng->gc_depth && eng->num_free < eng->gc_free_floor)) {
     eng->bump_ptr = eng->bump_end = 0;
     gc_for(eng, 1);
   }
   bump_refill_body(eng);
   tag_t r = (tag_t)(uintptr_t)eng->bump_ptr++;
-  if (jit_gc_stress)
-    eng->bump_end = eng->bump_ptr;   /* the next allocation of compiled code also takes the slow path */
+  if (jit_gc_stress == 1)
+    eng->bump_end = eng->bump_ptr;   /* -jgc: the next allocation of compiled code also takes the slow path */
   return r;
 }
 
@@ -16269,8 +16289,12 @@ decode_args(int argc, char **argv, struct engine_params *params, struct main_fla
         }
 #endif  /* WANT_JIT */
 #if WANT_JIT_WASM
-        else if (strcmp(p, "-jgc") == 0)
-          jit_gc_stress = 1;
+        else if (strncmp(p, "-jgc", 4) == 0) {
+          char *q = &p[4];
+          jit_gc_stress = *q ? (int)strtol(q, &q, 10) : 1;
+          if (*q || jit_gc_stress < 1)
+            FATAL("Usage: -jgc[N]");
+        }
 #endif
 #if WANT_SAMPLE
         else if (strcmp(p, "-nj") == 0) {
@@ -16396,8 +16420,13 @@ print_stats(struct engine *eng, size_t file_size, heapoffs_t start_size, counter
 #if WANT_JIT_WASM
   PRINT("%"PCOMMA"15"PRIcounter" calls of compiled code (%"PCOMMA""PRIcounter" original graphs, %"PCOMMA""PRIcounter" modules loaded in %.3f ms)\n",
         eng->num_jit_calls, eng->num_jit_orig, jit_wasm_modules, jit_wasm_load_ms);
-  PRINT("%"PCOMMA"15"PRIcounter" nested evaluations of compiled code (%"PCOMMA""PRIcounter" allocation slow paths%s)\n",
-        eng->num_jit_evals, eng->num_jit_allocs, jit_gc_stress ? ", each with a collection" : "");
+  {
+    char stress[32] = "";
+    if (jit_gc_stress > 1)
+      snprintf(stress, sizeof stress, ", +RTS -jgc%d", jit_gc_stress);
+    PRINT("%"PCOMMA"15"PRIcounter" nested evaluations of compiled code (%"PCOMMA""PRIcounter" allocation slow paths%s)\n",
+          eng->num_jit_evals, eng->num_jit_allocs, jit_gc_stress == 1 ? ", each with a collection" : stress);
+  }
   PRINT("%"PCOMMA"15"PRIcounter" compilations declined (of %"PCOMMA""PRIcounter" that compile asked for)\n",
         eng->num_jit_declined, eng->num_jit_compiles);
   PRINT("%"PCOMMA"15"PRIcounter" modules rejected at load\n", jit_wasm_rejected);

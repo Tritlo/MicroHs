@@ -15,14 +15,15 @@
 # compiled and declined depend on when the collections occur.
 # RTSFLAGS ('+' between two flags) are given to the JIT build only, e.g.
 # JitWasm:-H40k.  With JITGC=1 the JIT build also runs with +RTS -jgc
-# (collections at the helper calls of compiled code, see eval.c).
+# (collections at the helper calls of compiled code, see eval.c), and with
+# JITGCN=N also set, with +RTS -jgcN.
 mhs=$1
 shift
 fail=0
 for spec in "$@"; do
   t=${spec%%:*}
   fl=$(echo "${spec#$t}" | sed -e 's/^://' -e 's/+/ /g')
-  if [ -n "$JITGC" ]; then fl="$fl -jgc"; fi
+  if [ -n "$JITGC" ]; then fl="$fl -jgc$JITGCN"; fi
   $mhs -temscripten $t -o$t-int.js > /dev/null && \
   $mhs -temscripten_jit $t -o$t-jit.js > /dev/null || { echo "$t: does not build"; fail=1; continue; }
   node $t-int.js > $t.jwint 2>&1

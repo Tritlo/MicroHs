@@ -134,9 +134,11 @@ testwasmjitsem:
 # interpreter (see jitwasm.sh).  Version 1 compiles only at an explicit compile,
 # so they run without +RTS -j.  TEST.jitref has the functions that each test
 # compiles and declines.  JITGC=1 adds the collection stress, +RTS -jgc.
+# JitWasmAuto and JitWasmResched use +RTS -jgc31 instead: with a collection at
+# each allocation of compiled code they run for hours.
 testjitwasmall:
-	MHSDIR=.. sh jitwasm.sh "$(CRMHS)" JitWasm JitWasmCompile JitWasmAuto JitWasmSelfLoop \
-	  JitWasmCCall JitWasmSeqDiv JitWasmResched
+	MHSDIR=.. sh jitwasm.sh "$(CRMHS)" JitWasm JitWasmCompile JitWasmSelfLoop JitWasmCCall JitWasmSeqDiv
+	MHSDIR=.. JITGCN=31 sh jitwasm.sh "$(CRMHS)" JitWasmAuto JitWasmResched
 
 testjscallback:
 	MHSDIR=.. $(CRMHS) -temscripten JSCallback -of.js && node f.js > JSCallback.out 2>&1 && diff JSCallback.ref JSCallback.out
