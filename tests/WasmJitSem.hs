@@ -41,7 +41,15 @@ inCallback act = do
 tryShow :: Show a => a -> IO String
 tryShow x = do
   r <- try (evaluate (let s = show x in length s `seq` s))
-  return $ either (\ e -> "<" ++ show (e :: SomeException) ++ ">") id r
+  return $ either (\ e -> "<" ++ tidy (show (e :: SomeException)) ++ ">") id r
+  where
+    -- An error call without its place in this file, so that the reference
+    -- does not change when the file does.
+    tidy s | take 7 s == "error: " = "error: " ++ afterPlace (dropWhile (/= ',') s)
+           | otherwise = s
+    afterPlace (':' : ' ' : m) = m
+    afterPlace (_ : t) = afterPlace t
+    afterPlace [] = []
 
 -- As check2, with arguments that are thunks, not values.
 check2Lazy :: Show c => String -> (Double -> Double -> c) -> [(Double, Double)] -> IO (IO ())
@@ -243,6 +251,30 @@ specLetArg x y = let t = doubling (x - y) (1 :: Int) in if x > 2 then t + 1 else
 doubling :: Double -> Int -> Double
 doubling d n = if n == 0 then d else doubling (d * 2) (n - 1)
 
+-- Laziness of speculative values: an operand that is bottom and not demanded,
+-- a value forced on one path only, a division by zero not demanded, and a
+-- chain of lets.  Compiled code must raise exactly where the interpreter does.
+specDiscard :: Double -> Double -> Double
+specDiscard x y =
+  let s = x + y * 2
+      c = x > y
+  in  if y > 100 then 0 else if c then s else s + 1
+specOnePath :: Double -> Double -> Double
+specOnePath x y =
+  let s = x * y
+  in  if y > 0 then (x `seq` s) else 7
+specDiv :: Int -> Int -> Int
+specDiv x y =
+  let q = x `quot` y
+      r = x `rem` y
+  in  if y == 0 then 1 else q + r
+specNest :: Double -> Double -> Double
+specNest x y =
+  let a = x + 1
+      b = a * y
+      c = b > x
+  in  if y > 100 then 0 else if c then b else a
+
 -- Tail calls of compiled code (Note [Tail calls of compiled code] in
 -- jit_wasm.c): a loop of self tail calls, long enough to use up the slice.
 sumLoop :: Int -> Int -> Int
@@ -270,7 +302,7 @@ checkThrows :: IO (IO ())
 checkThrows = do
   let run f = do
         rs <- mapM (\ k -> tryShow (f (k `rem` 7))) [1 .. 1500 :: Int]
-        return (show (length (filter ((== "<error:") . take 7) rs)) ++ " caught")
+        return (show (length (filter (== "<error: boom>") rs)) ++ " caught")
   r <- run throwAt
   let g = compile throwAt
   return $ do
@@ -353,6 +385,12 @@ main = do
     , check2Lazy "specArg lazy" specArg [(1, 2), (3, 0.5)]
     , check2 "specLetArg" specLetArg [(1, 2), (3, 0.5)]
     , check2Lazy "specLetArg lazy" specLetArg [(1, 2), (3, 0.5)]
+    , check2 "probe discard bottom x" specDiscard [(undefined, 200), (error "boom", 200)]
+    , check2 "probe forced bottom y" specDiscard [(1, undefined)]
+    , check2 "probe one path" specOnePath [(undefined, -1), (undefined, 0), (2, 3)]
+    , check2 "probe div by zero unused" specDiv [(5, 0), (minBound, -1), (7, 2)]
+    , check2 "probe nest" specNest [(undefined, 200), (1, 2), (3, 0.5)]
+    , check2Lazy "probe nest lazy" specNest [(1, 2), (3, 0.5), (1, 200)]
     , check2 "sumLoop" sumLoop [(0, 100000), (5, 0)]
     , check "sumRec" sumRec [10, 3000]
     , check "evenSum" evenSum [0, 10, 20]

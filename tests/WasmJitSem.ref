@@ -52,6 +52,12 @@ specArg: 12.0 10.0
 specArg lazy: 19.0 18.0
 specLetArg: 0.0 6.0
 specLetArg lazy: 0.0 6.0
+probe discard bottom x: 0.0 0.0
+probe forced bottom y: <error: undefined>
+probe one path: 7.0 7.0 6.0
+probe div by zero unused: 1 <arithmetic overflow> 4
+probe nest: 0.0 4.0 4.0
+probe nest lazy: 6.25 4.5 0.0
 sumLoop: 705082704 5
 sumRec: 55 4501500
 evenSum: 0 1786 545640
