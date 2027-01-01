@@ -9,6 +9,10 @@
 # and "rejected N" (modules rejected at load).  Lines that start with '#' are
 # comments; they give the reason for each decline.  So a function that falls
 # back to the interpreter fails the test, although its output stays the same.
+# With JITGC only the rejected count is checked: the collector reduces the
+# graph, and compile can then find a partial application of a primitive where
+# it found a function (plus1 and inc3 of JitCompile, (+ k)), so the numbers
+# compiled and declined depend on when the collections occur.
 # RTSFLAGS ('+' between two flags) are given to the JIT build only, e.g.
 # JitWasm:-H40k.  With JITGC=1 the JIT build also runs with +RTS -jgc
 # (collections at the helper calls of compiled code, see eval.c).
@@ -33,10 +37,11 @@ for spec in "$@"; do
     echo "$t: the output differs from the interpreter's, see $t.jwdiff"; fail=1
   elif [ -z "$calls" ] || [ "$calls" -eq 0 ]; then
     echo "$t: no compiled code ran"; fail=1
-  elif [ -f $t.jitref ] && grep -v '^#' $t.jitref > $t.jwref && \
+  elif [ -f $t.jitref ] && grep -v '^#' $t.jitref | grep "${JITGC:+^rejected}" > $t.jwref && \
        ! sed -n -e 's/^ *\([0-9,]*\) functions compiled.*/compiled \1/p' \
          -e 's/^ *\([0-9,]*\) compilations declined.*/declined \1/p' \
-         -e 's/^ *\([0-9,]*\) modules rejected.*/rejected \1/p' $t.jwjit | tr -d , | diff $t.jwref - > $t.jwdiff; then
+         -e 's/^ *\([0-9,]*\) modules rejected.*/rejected \1/p' $t.jwjit | tr -d , | \
+         grep "${JITGC:+^rejected}" | diff $t.jwref - > $t.jwdiff; then
     echo "$t: the counts of the JIT differ from $t.jitref, see $t.jwdiff"; fail=1
   else
     echo "$t: same output as the interpreter, $calls calls of compiled code"
