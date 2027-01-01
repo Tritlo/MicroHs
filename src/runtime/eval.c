@@ -5143,7 +5143,10 @@ sample_hot(struct engine *eng, struct sample_entry *e)
 #if WANT_JIT
   /* Version 1 of the WebAssembly JIT compiles only at an explicit compile:
    * outside a callback compiled code does not run, so its original graph
-   * stays hot, and +RTS -j would compile it again and again. */
+   * stays hot, and +RTS -j would compile it again and again.  The test is at
+   * compile time, so the code of jit_hot is also not in evali, which reaches
+   * sample_hot from the end of a slice.  With that code, evali was 5 % bigger
+   * and the interpreter 3 to 7 % slower in Chromium, with nothing compiled. */
   if (jit_auto && !WANT_JIT_WASM)
     jit_hot(eng, e);
 #else
