@@ -131,14 +131,31 @@ before (jc_direct_callee).  So in mutual recursion one direction is direct
 and the other goes through the stub and the helper.  Nothing depends on how
 a JavaScript host resolves an import beyond this order.
 
+Lifetime.  The caller's module gets the f of the callee at its
+instantiation and keeps it.  If the collector frees the callee's
+descriptor, jit_code_free gives the table slot back, but the caller still
+calls that f, and the callee reads its references from freed memory.  So
+the callee's descriptor must live as long as the caller's.  The front end
+puts the callee's D_JIT node in the references of the caller (jd_refs):
+jc_direct_callee for a direct call, jc_tail_app (JTK_JIT) for a tail call.
+The collector marks the references of each D_JIT node that it keeps, and
+it frees a descriptor only with its node.  A D_JIT node is a value, so no
+reduction overwrites it.  So while the caller's node lives, the callee's
+node and descriptor live.  A tail call needs the reference also for the
+callee's node, which its code holds as a constant (JB_TAIL_JIT), on both
+targets.
+
 Exceptions.  An exception, or an rnf abort, unwinds through direct calls
 with longjmp, past the decrements of jit_depth; each place that catches
 restores jit_depth (see Note [The WebAssembly JIT]).
 
 Collections.  A direct call follows the allocation of its application by
-the caller, and the callee can collect.  Under +RTS -jgc every allocation
-after a slow path takes the slow path, which collects, so a collection
-happens before each direct call and in each callee that allocates. */
+the caller, and the callee can collect.  A direct call does not pass the
+entry of jit_wasm_eval, where +RTS -jgc empties the run of free cells.
+But under -jgc each allocation slow path of compiled code collects and
+leaves the run empty.  So from the first slow path on, each allocation of
+compiled code collects, also the allocation before a direct call, until C
+code allocates again (see Note [Roots of a nested evaluation] in eval.c). */
 
 static const char *const ja_rname[JR_NUM] = {
   [JR_R0] = "R0", [JR_R1] = "R1", [JR_R2] = "R2",

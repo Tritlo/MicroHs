@@ -3228,6 +3228,7 @@ jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e,
   case JTK_JIT: {
     struct jc_block *tj = jc_emit_a(JB_TAIL_JIT, tail_n);
     tj->imm = jit_fn.node_bits;
+    (void)jc_add_ref(jit_fn);   /* keeps the callee alive, see Note [Direct calls of compiled code] in jit_wasm.c */
     tj->l1 = jc_yield_lbl();
     break;
   }
@@ -3522,6 +3523,7 @@ jc_direct_callee(struct jc_env *env, struct jc_exp *e, struct jc_block *k)
     k->l3 = 2;
     k->l2 = n;
     k->imm = ve->ref.node_bits;
+    (void)jc_add_ref(ve->ref);  /* keeps the callee alive, see Note [Direct calls of compiled code] */
   }
 }
 
