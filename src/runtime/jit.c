@@ -525,11 +525,16 @@ struct jc_env {
   int            ix;
   int            lbl;           /* join label for JN_JOIN */
   NODEPTR        ref;
-  NODEPTR        callee;        /* JN_DIRECT of a lazy let: its thunk applies callee to */
-  int            nargs;         /*   nargs arguments, or callee is 0; see jc_let_callee */
+  NODEPTR        callee;        /* JN_DIRECT of a lazy let, or JN_PARAM: its node applies */
+  int            nargs;         /*   callee to nargs arguments, or callee is 0; see jc_let_callee */
 };
 
 struct jc_def { int var; struct jc_exp *exp; NODEPTR orig; };  /* orig is its node in the graph */
+
+/* What a lifted function knows about a parameter: its caller passes a partial
+ * application of the compiled function f to n arguments, or f is 0.  See Note
+ * [Direct calls at the force of a lazy let]. */
+struct jc_pap { NODEPTR f; int n; };
 
 static int *jc_uses;            /* the number of uses of each entry by the copies */
 static int *jc_sizes;           /* jc_entry_size of each entry, 0 if it is not known yet */
@@ -2101,8 +2106,9 @@ jc_known_jit(struct jc_env *env, int v)
 }
 
 /* On WebAssembly, record in le, the entry of a lazy let with the right side e,
- * that its thunk is an application of a compiled function that exists now.
- * See Note [Direct calls at the force of a lazy let]. */
+ * that its thunk is an application of a compiled function that exists now,
+ * directly or through a let or a parameter that is a partial application of
+ * it.  See Note [Direct calls at the force of a lazy let]. */
 static void
 jc_let_callee(struct jc_env *env, struct jc_exp *e, struct jc_env *le)
 {
@@ -2111,6 +2117,11 @@ jc_let_callee(struct jc_env *env, struct jc_exp *e, struct jc_env *le)
   if (!JC_WASM_BLOCKS || n == 0 || h->kind != JE_VAR)
     return;
   NODEPTR f = jc_known_jit(env, h->var);
+  struct jc_env *hv = jc_lookup(env, h->var);
+  if (!f.node_bits && hv && (hv->kind == JN_DIRECT || hv->kind == JN_PARAM) && hv->callee.node_bits) {
+    f = hv->callee;
+    n += hv->nargs;
+  }
   if (f.node_bits && n <= (int)JIT(f)->jd_arity) {
     le->callee = f;
     le->nargs = n;
@@ -4555,11 +4566,17 @@ arguments.  Else the helper evaluates it, as before.
 
 The front end only selects the function.  At the let, jc_let_callee records
 that the right side applies a compiled function f that exists now to n
-arguments.  At a force, jc_let_force puts f in imm of the block if n is the
-arity of f, and adds the arity to the depth of the force, because
-JI_CALL_JIT pushes the spine without a check.  The force of a let of a call
-of the function itself uses the helper: the code does not have the node of
-the function as a constant.  No force in the game's prediction needs it.
+arguments.  The head of the right side can also be a partial application of
+f to m arguments (the look-through): a lazy let of the same function, or a
+parameter of a lifted function whose caller passes such a let, or such a
+parameter of its own.  The lifter finds these (jc_lift_pap) and gives each
+lifted function what its caller passes (struct jc_pap, in jc_lift_helper).
+Then n is m plus the arguments of the right side.  At a force, jc_let_force
+puts f in imm of the block if n is the arity of f, and adds the arity to
+the depth of the force, because JI_CALL_JIT pushes the spine without a
+check.  The force of a let of a call of the function itself uses the
+helper: the code does not have the node of the function as a constant.  No
+force in the game's prediction needs it.
 
 The node in the slot can be different at the force from the node that the
 let made:
@@ -4570,6 +4587,10 @@ let made:
     indirection that it removes can change a field.
   * It is under evaluation.  This target has no blackhole, so it is still an
     application: of f, or of the function of a later tail call.
+  * For the look-through, the function field of the node is the partial
+    application: the node of the other let, or the argument.  It can also
+    be different from what the front end saw, for the same reasons.  The
+    front end does not examine each call of a lifted function either.
 So the force examines the node again, immediately before the call
 (jc_x_force_let).  From the node, the arity of f times: the node must be a
 pointer to a cell (bit 1 is 0), and the function field of the cell must be a
@@ -6406,7 +6427,8 @@ jc_list(FILE *f, struct jc_block *blocks)
     ja_list_pool(f);
 }
 
-static NODEPTR jc_fun1(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int name);
+static NODEPTR jc_fun1(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int name,
+                       const struct jc_pap *paps, int npaps);
 
 /* Note [Declines per function]
    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -6438,7 +6460,8 @@ jit_wasm_declined(const char **why)
 
 /* Compile the function expr: see jc_fun1, and Note [Declines per function]. */
 static NODEPTR
-jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int name)
+jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int name,
+       const struct jc_pap *paps, int npaps)
 {
 #if WANT_JIT_WASM
   jmp_buf saved;
@@ -6454,19 +6477,21 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
     jc_why = 0;
     return orig;
   }
-  NODEPTR fn = jc_fun1(base_env, self, expr, orig, name);
+  NODEPTR fn = jc_fun1(base_env, self, expr, orig, name, paps, npaps);
   memcpy(jc_failed, saved, sizeof saved);
   return fn;
 #else
-  return jc_fun1(base_env, self, expr, orig, name);
+  return jc_fun1(base_env, self, expr, orig, name, paps, npaps);
 #endif
 }
 
 /* Compile the function expr, which has no case, let, or lambda that is not
  * in tail position.  self is its name for itself, if it has one, and name
- * its name for the listing. */
+ * its name for the listing.  paps has what the caller passes in the first
+ * npaps parameters (see jc_lift_helper). */
 static NODEPTR
-jc_fun1(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int name)
+jc_fun1(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int name,
+        const struct jc_pap *paps, int npaps)
 {
   struct jc_exp *body;
   int arity = jc_peel_lams(expr, &body);
@@ -6525,8 +6550,13 @@ jc_fun1(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, in
     jc_tail(0, 0, 2, env, body);
   } else {
     /* Slot 0 is the function; the arguments stay on the spine. */
-    for (int i = arity; i-- > 0; )
+    for (int i = arity; i-- > 0; ) {
       env = jc_bind(env, params[i], JN_PARAM, i, false);
+      if (i < npaps) {
+        env->callee = paps[i].f;
+        env->nargs = paps[i].n;
+      }
+    }
     if (self != JC_NOVAR)
       env = jc_bind(env, self, JN_DIRECT, 0, true);
     if (JC_WASM_BLOCKS && self != JC_NOVAR && jc_has_tail_self_call(self, arity, body)) {
@@ -6600,7 +6630,7 @@ jc_fun1(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, in
  * replaced by a call.  A foreign function becomes a reference to its node. */
 
 /* A list of variables. */
-struct jc_vars { struct jc_vars *next; int var; };
+struct jc_vars { struct jc_vars *next; int var; struct jc_pap pap; };   /* pap: see jc_lift_pap */
 
 static bool
 jc_elem(int v, struct jc_vars *vs)
@@ -6615,7 +6645,8 @@ jc_elem(int v, struct jc_vars *vs)
  * and the number of the next one. */
 struct jc_lift { struct jc_env *env; int n; };
 
-static NODEPTR jc_lifted_fun(struct jc_env *base_env, int *next_id, int self, NODEPTR orig, struct jc_exp *expr, int name);
+static NODEPTR jc_lifted_fun(struct jc_env *base_env, int *next_id, int self, NODEPTR orig, struct jc_exp *expr, int name,
+                             const struct jc_pap *paps, int npaps);
 
 /* The free variables of the expression that are in outer, in the order they occur. */
 struct jc_fvs { int *vars; int n, max; struct jc_vars *outer; };
@@ -7355,6 +7386,33 @@ jc_graph(struct jc_env *env, struct jc_exp *e)
 
 static struct jc_exp *jc_lift_nontail(struct jc_lift *st, struct jc_vars *bound, struct jc_exp *e);
 
+/* On WebAssembly, the partial application of a compiled function that exists
+ * now that e is, where the variables bound are in scope; else f is 0.  Its
+ * head can be such a function, or a let or a parameter that is such a
+ * partial application.  See Note [Direct calls at the force of a lazy let]. */
+static struct jc_pap
+jc_lift_pap(struct jc_lift *st, struct jc_vars *bound, struct jc_exp *e)
+{
+  struct jc_pap p = { { 0 }, 0 };
+  int m;
+  struct jc_exp *h = jc_head(e, &m);
+  if (!JC_WASM_BLOCKS || m == 0 || h->kind != JE_VAR)
+    return p;
+  struct jc_vars *b = bound;
+  while (b && b->var != h->var)
+    b = b->next;
+  if (b) {
+    p = b->pap;
+    m += p.n;
+  } else {
+    p.f = jc_known_jit(st->env, h->var);
+  }
+  if (!p.f.node_bits || m >= (int)JIT(p.f)->jd_arity)
+    return (struct jc_pap){ { 0 }, 0 };
+  p.n = m;
+  return p;
+}
+
 /* Make the expression a function of its free variables, and return a call of it.
  * For let v = d in v the function is recursive instead, and v is a call of it. */
 static struct jc_exp *
@@ -7366,8 +7424,16 @@ jc_lift_helper(struct jc_lift *st, struct jc_vars *bound, struct jc_exp *e)
   struct jc_exp *call = jc_app_vars(jc_var(name), fv.vars, fv.n);
   bool rec = e->kind == JE_LETREC;
   struct jc_exp *lifted = jc_lams(fv.vars, fv.n, rec ? jc_subst(e->var, call, e->a) : e);
+  /* The parameters that are partial applications of compiled functions. */
+  struct jc_pap *paps = jc_alloc((size_t)(fv.n + 1) * sizeof(struct jc_pap));
+  for (int i = 0; i < fv.n; i++) {
+    struct jc_vars *b = bound;
+    while (b && b->var != fv.vars[i])
+      b = b->next;
+    paps[i] = b ? b->pap : (struct jc_pap){ { 0 }, 0 };
+  }
   int n = st->n + 1;
-  NODEPTR fun = jc_lifted_fun(st->env, &n, rec ? name : JC_NOVAR, NIL_NODEPTR, lifted, name);
+  NODEPTR fun = jc_lifted_fun(st->env, &n, rec ? name : JC_NOVAR, NIL_NODEPTR, lifted, name, paps, fv.n);
   st->env = jc_bind_ref(st->env, name, fun);
   st->n = n;
   return call;
@@ -7398,8 +7464,8 @@ jc_lift_tail(struct jc_lift *st, struct jc_vars *bound, struct jc_exp *e)
     r->b = e->b ? jc_lift_tail(st, bound, e->b) : 0;
     return r;
   case JE_LET1: {
-    struct jc_vars b = { bound, e->var };
     x = jc_is_join_let(e) ? jc_lift_tail(st, bound, e->a) : jc_lift_nontail(st, bound, e->a);
+    struct jc_vars b = { bound, e->var, jc_lift_pap(st, bound, x) };
     return jc_let(JE_LET1, e->var, x, jc_lift_tail(st, &b, e->b));
   }
   case JE_LAM:
@@ -7553,7 +7619,8 @@ jc_lifted_uses(struct jc_exp *e, int var, bool tail)
  * lifted function.  orig is the node that the function was extracted from;
  * a lifted function has none, and gets a graph here. */
 static NODEPTR
-jc_lifted_fun(struct jc_env *base_env, int *next_id, int self, NODEPTR orig, struct jc_exp *expr, int name)
+jc_lifted_fun(struct jc_env *base_env, int *next_id, int self, NODEPTR orig, struct jc_exp *expr, int name,
+              const struct jc_pap *paps, int npaps)
 {
   struct jc_exp *body;
   int arity = jc_peel_lams(expr, &body);
@@ -7561,7 +7628,7 @@ jc_lifted_fun(struct jc_env *base_env, int *next_id, int self, NODEPTR orig, str
   struct jc_vars *bound = 0;
   for (int i = 0; i < arity; i++) {
     struct jc_vars *b = jc_alloc(sizeof(struct jc_vars));
-    *b = (struct jc_vars){ bound, params[i] };
+    *b = (struct jc_vars){ bound, params[i], i < npaps ? paps[i] : (struct jc_pap){ { 0 }, 0 } };
     bound = b;
   }
   struct jc_lift st = { base_env, *next_id };
@@ -7596,7 +7663,7 @@ jc_lifted_fun(struct jc_env *base_env, int *next_id, int self, NODEPTR orig, str
     orig = jc_graph(st.env, (self != JC_NOVAR && jc_has_fv(expr, self)) ?
                             jc_let(JE_LETREC, self, expr, 0) : expr);
   }
-  NODEPTR fn = jc_fun(st.env, self, expr, orig, name);
+  NODEPTR fn = jc_fun(st.env, self, expr, orig, name, paps, npaps);
   if (!is_NIL(local_stub))
     JIT(local_stub)->jd_refs[0] = JIT(local_stub)->jd_orig = fn;
   return fn;
@@ -7921,13 +7988,13 @@ jc_compile(void)
     if (defs[i].var == self)
       continue;
     int id = 0;
-    NODEPTR fun = jc_lifted_fun(env, &id, defs[i].var, defs[i].orig, defs[i].exp, defs[i].var);
+    NODEPTR fun = jc_lifted_fun(env, &id, defs[i].var, defs[i].orig, defs[i].exp, defs[i].var, 0, 0);
     if (!is_NIL(stubs[i]))
       JIT(stubs[i])->jd_refs[0] = JIT(stubs[i])->jd_orig = fun;
     env = jc_bind_ref(env, defs[i].var, fun);
   }
   int id = 0;
-  NODEPTR res = jc_lifted_fun(env, &id, self, jx[0].orig, e, self);
+  NODEPTR res = jc_lifted_fun(env, &id, self, jx[0].orig, e, self, 0, 0);
   if (!is_NIL(self_stub))
     JIT(self_stub)->jd_refs[0] = JIT(self_stub)->jd_orig = res;
   return res;

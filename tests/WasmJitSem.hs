@@ -510,6 +510,19 @@ checkLetRaise = do
     c <- run g
     putStrLn $ "letRaise: " ++ unwords r ++ (if c == r then "" else "  compiled: " ++ unwords c)
 
+-- The look-through: the thunk of each let applies p, a let of a partial
+-- application of letStep, which the two lets share.  The front end lifts
+-- t1 * t1 and t2 * t2 into functions of their own, which get p as a
+-- parameter, so the look-through goes across the lift.  letStep is a self
+-- loop: if it changed the cells of p, which are not its own, t2 would be
+-- wrong.
+letPap :: Int -> Int
+letPap n =
+  let p = letStep n
+      t1 = p 5
+      t2 = p 7
+  in  if n > 1000 then 0 else t1 * t1 + t2 * t2
+
 checkDecl :: IO (IO ())
 checkDecl = do
   a <- primArrAlloc 8 (0 :: Int)
@@ -609,6 +622,7 @@ main = do
     , check "letSeq" letSeq [4, 2000]
     , checkLetFirst
     , checkLetRaise
+    , check "letPap" letPap [4, 2000]
     , checkDecl
     , check2 "ccall" ccall [(3, 4), (1, 1)]
     , check "ccallF" ccallF [0.5]
