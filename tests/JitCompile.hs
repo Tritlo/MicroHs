@@ -443,6 +443,62 @@ testOrdCmp = do
         , [ cTW64 x y | x <- w64, y <- w64 ] == [ cmpTailWord64 x y | x <- w64, y <- w64 ]
         )
 
+-- Comparisons in tail position that return a Bool: Int, Word, Int64, Word64,
+-- Double with NaN and infinities, and a literal on either side.  The seq
+-- keeps each one a function of its own, not the primitive.
+cmpBoolLtInt :: Int -> Int -> Bool
+cmpBoolLtInt x y = x `seq` x < y
+
+cmpBoolLeWord :: Word -> Word -> Bool
+cmpBoolLeWord x y = x `seq` x <= y
+
+cmpBoolGtInt64 :: Int64 -> Int64 -> Bool
+cmpBoolGtInt64 x y = x `seq` x > y
+
+cmpBoolGeWord64 :: Word64 -> Word64 -> Bool
+cmpBoolGeWord64 x y = x `seq` x >= y
+
+cmpBoolEqDbl :: Double -> Double -> Bool
+cmpBoolEqDbl x y = x `seq` x == y
+
+cmpBoolNeDbl :: Double -> Double -> Bool
+cmpBoolNeDbl x y = x `seq` x /= y
+
+cmpBoolLitL :: Int -> Bool
+cmpBoolLitL x = x `seq` (-1 :: Int) < x
+
+cmpBoolLitR :: Word -> Bool
+cmpBoolLitR x = x `seq` x >= (4096 :: Word)
+
+testBoolCmp :: IO ()
+testBoolCmp = do
+  let is  = [minBound, minBound + 1, -4096, -2, -1, 0, 1, 4095, 4096, maxBound - 1, maxBound] :: [Int]
+      ws  = [0, 1, 4095, 4096, maxBound - 1, maxBound] :: [Word]
+      i64 = [minBound, -1, 0, 1, maxBound] :: [Int64]
+      w64 = [0, 1, 4096, maxBound - 1, maxBound] :: [Word64]
+      ds  = [0 / 0, -(1 / 0), -1.5, -0.0, 0, 0.5, 1 / 0] :: [Double]
+  -- Evaluate once before compile so Ord dictionaries resolve to primitives.
+  _ <- evaluate (cmpBoolLtInt 0 1 && cmpBoolLeWord 0 1 && not (cmpBoolGtInt64 0 1) && not (cmpBoolGeWord64 0 1)
+                 && not (cmpBoolEqDbl 0 1) && cmpBoolNeDbl 0 1 && cmpBoolLitL 0 && not (cmpBoolLitR 0))
+  let cLtI  = compile cmpBoolLtInt
+      cLeW  = compile cmpBoolLeWord
+      cGtI  = compile cmpBoolGtInt64
+      cGeW  = compile cmpBoolGeWord64
+      cEqD  = compile cmpBoolEqDbl
+      cNeD  = compile cmpBoolNeDbl
+      cLitL = compile cmpBoolLitL
+      cLitR = compile cmpBoolLitR
+  print ( [ cLtI x y | x <- is,  y <- is  ] == [ cmpBoolLtInt x y    | x <- is,  y <- is  ]
+        , [ cLeW x y | x <- ws,  y <- ws  ] == [ cmpBoolLeWord x y   | x <- ws,  y <- ws  ]
+        , [ cGtI x y | x <- i64, y <- i64 ] == [ cmpBoolGtInt64 x y  | x <- i64, y <- i64 ]
+        , [ cGeW x y | x <- w64, y <- w64 ] == [ cmpBoolGeWord64 x y | x <- w64, y <- w64 ]
+        )
+  print ( [ cEqD x y | x <- ds, y <- ds ] == [ cmpBoolEqDbl x y | x <- ds, y <- ds ]
+        , [ cNeD x y | x <- ds, y <- ds ] == [ cmpBoolNeDbl x y | x <- ds, y <- ds ]
+        , map cLitL is == map cmpBoolLitL is
+        , map cLitR ws == map cmpBoolLitR ws
+        )
+
 -- Join point used from multiple arms at different depths (0, 1, 2 fields),
 -- and never evaluated on the fast path.
 joinMulti :: Maybe (Int, Int) -> Int -> Int
@@ -982,6 +1038,8 @@ main = do
   print (sum [ compile (mulAdd k) 2 | k <- [1 .. 300 :: Int] ])
   -- 3-way Ordering comparisons (T_ICMP, T_UCMP, T_ICMP64, T_UCMP64).
   testOrdCmp
+  -- Comparisons in tail position that return a Bool.
+  testBoolCmp
   -- Join points (tail-only let), nested join points, self-loop join points,
   -- and seq commuting/simplification.
   testJoinAndSeq
