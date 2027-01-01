@@ -1500,7 +1500,7 @@ static const char *const jc_hname[] = {
                                 /*   R0 := the redex; pop a entries, also the redex */ \
   B(RETURN_COMPACT2)            /* the redex := compact C_b_2(T0, T1); R0 := redex; pop a entries incl redex */ \
   B(RETURN_CON)                 /* push a-1 contiguous spine cells from R0, and R0 := constructor imm */ \
-  B(TAIL_JIT)                   /* push a-1 spine cells, R0 := D_JIT imm, slice check -> l1, jump to code */ \
+  B(TAIL_JIT)                   /* push a-1 spine cells (in one block, or linked if l3), R0 := D_JIT imm, slice check -> l1, jump to code */ \
   B(PUSH_SPINE)                 /* push a-1 contiguous spine cells from R0, R0 := prim imm (if b) else T3 */ \
   B(SELF_TAIL_CALL)             /* a tail call of the function itself: */ \
   B(MOVE_ARGS)                  /*   move the a new arguments, which are on top of b entries, to the parameters */
@@ -3168,6 +3168,24 @@ jc_tail_compact2(int arity, int depth, struct jc_env *env, int ck, struct jc_exp
 
 enum jc_tail_kind { JTK_TOP, JTK_CON, JTK_JIT, JTK_UNWIND, JTK_SELF };
 
+/* The tail call of compiled code at the end of jc_tail_app: of jit_fn
+ * (JTK_JIT), or of the function itself (JTK_SELF, the function in T3).
+ * linked is true for the slow path, where the spine cells are not in one
+ * block.  So the slow path also stays in compiled code. */
+static void
+jc_tail_jit(enum jc_tail_kind tk, int tail_n, NODEPTR jit_fn, bool linked)
+{
+  struct jc_block *tj = jc_emit_a(JB_TAIL_JIT, tail_n);
+  if (tk == JTK_SELF) {
+    tj->b = 1;                  /* the function itself, in T3 */
+  } else {
+    tj->imm = jit_fn.node_bits;
+    (void)jc_add_ref(jit_fn);   /* keeps the callee alive, see Note [Direct calls of compiled code] in jit_wasm.c */
+  }
+  tj->l1 = jc_yield_lbl();
+  tj->l3 = linked;
+}
+
 /* Compile a tail application f a by allocating only the child cells,
  * overwriting the redex node with (f, a), leaving the redex on top of the
  * stack, and f in R0.  tk selects the fast-path exit:
@@ -3225,19 +3243,10 @@ jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e,
     }
     jc_emit_a(JB_TAIL_JUMP, JH_RET);
     break;
-  case JTK_JIT: {
-    struct jc_block *tj = jc_emit_a(JB_TAIL_JIT, tail_n);
-    tj->imm = jit_fn.node_bits;
-    (void)jc_add_ref(jit_fn);   /* keeps the callee alive, see Note [Direct calls of compiled code] in jit_wasm.c */
-    tj->l1 = jc_yield_lbl();
+  case JTK_JIT:
+  case JTK_SELF:
+    jc_tail_jit(tk, tail_n, jit_fn, false);
     break;
-  }
-  case JTK_SELF: {
-    struct jc_block *tj = jc_emit_a(JB_TAIL_JIT, tail_n);
-    tj->b = 1;                  /* the function itself, in T3 */
-    tj->l1 = jc_yield_lbl();
-    break;
-  }
   case JTK_UNWIND: {
     struct jc_block *ps = jc_emit_a(JB_PUSH_SPINE, tail_n);
     ps->b = head->kind == JE_PRIM;
@@ -3259,9 +3268,13 @@ jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e,
         jc_push_exp(arity, depth, env, f);
         jc_push_exp(arity, depth + 1, env, a);
         jc_emit(JB_POP_PAIR);
+        if (tk == JTK_SELF && head->kind == JE_VAR)
+          jc_load_leaf_to(JR_T3, depth, env, head);
         jc_emit_a(JB_OVERWRITE_REDEX, pop);
         if (tk == JTK_TOP)
           jc_emit_l(JB_JUMP, ljoin);
+        else if (tk == JTK_JIT || tk == JTK_SELF)
+          jc_tail_jit(tk, tail_n, jit_fn, true);
         else
           jc_emit_a(JB_TAIL_JUMP, (tk == JTK_CON && tail_n == 1) ? JH_RET : JH_TOP);
       });
@@ -5071,11 +5084,17 @@ jc_expand(struct jc_block *b)
     jc_li(JR_R0, b->imm, "");
     break;
   case JB_TAIL_JIT:
+    /* The fast path allocated the spine cells in one block, one after the
+     * other.  The slow path (l3) allocated them one at a time, so there the
+     * function field of a cell gives the next cell. */
     for (int i = 0; i < a - 1; i++) {
       if (i == 0) {
         I_PUSH(JR_R0);
       } else {
-        I_ADDI(JR_T0, JR_R0, i * CELL);
+        if (b->l3)
+          I_LOAD(JR_T0, i == 1 ? JR_R0 : JR_T0, 0);
+        else
+          I_ADDI(JR_T0, JR_R0, i * CELL);
         I_PUSH(JR_T0);
       }
     }

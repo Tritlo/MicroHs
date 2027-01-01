@@ -101,7 +101,12 @@ have counted the reduction (JI_SUBSIW of the slice) and yield when the
 slice is used up; and a tail call does not change the depth of nested
 calls.  The callee returns to our caller, the evaluator or jit_wasm_eval,
 with the node to continue with.  If the callee is still a forwarding stub,
-it returns the function it forwards to, as before. */
+it returns the function it forwards to, as before.  When the cells of the
+application do not fit in the run of free cells, the slow path allocates
+them one at a time, which can collect, and then makes the same tail call.
+It finds the cells of the spine by their function fields (JB_TAIL_JIT with
+l3), because they are not in one block.  So a loop stays in compiled code
+across a collection. */
 
 /* Note [Direct calls of compiled code]
    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
