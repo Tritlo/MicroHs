@@ -23,6 +23,7 @@ import Primitives(primDoubleFromInt, primDoubleFromWord, primDoubleFromInt64, pr
                   IOArray, primArrAlloc, primArrRead, primArrWrite,
                   primIntSubR, primWordSubR, primInt64SubR, primWord64SubR)
 import System.IO.Unsafe(unsafePerformIO)
+import System.Mem(performGCWithReduction)
 import System.RTS(Stats(..), getStats)
 
 foreign import javascript unsafe "$1()" callJS :: JSVal -> IO ()
@@ -657,4 +658,12 @@ main = do
     , check "ccallI" ccallI [-7, minBound]
     , check "ccallL" ccallL [-5000000000]
     ]
+  -- The compiles run in the callback.  The collector and the compile
+  -- (jc_rewrite_pap) rewrite under-applied combinators of a graph in
+  -- different ways, so the functions that a compile finds depend on whether
+  -- a collection came first, i.e., on the heap and on the browser.  One
+  -- collection with its reductions here gives the graphs the collector's
+  -- form before any compile, in each configuration, so the count of
+  -- functions that testwasmjitsem checks is the same in each.
+  performGCWithReduction
   inCallback (sequence_ acts)

@@ -4599,10 +4599,10 @@ At a force, jc_let_force puts f in imm of the block if n is the arity of f,
 and adds the arity to the depth of the force, because JI_CALL_JIT pushes
 the spine without a check.  The force of a let of a call of the function
 itself uses the helper: the code does not have the node of the function as
-a constant.  No force in the game's prediction needs it.  A function that
-does not exist as compiled code when the lifted function is compiled (one
-that the back end declines, or one that is compiled later and is still a
-forwarding stub) gives no hint.
+a constant.  No force in the programs that were measured needs it.  A
+function that does not exist as compiled code when the lifted function is
+compiled (one that the back end declines, or one that is compiled later and
+is still a forwarding stub) gives no hint.
 
 The node in the slot can be different at the force from the node that the
 let made:

@@ -14460,8 +14460,8 @@ and these stay out of evali:
     does not call them.
 When the code of jit_hot was in evali, evali in the browser_jit binary had
 8,779 bytes and 19 locals, against 8,313 and 17 without WANT_JIT_WASM, and
-with nothing compiled the interpreter was 3 to 10 % slower in Chromium (the
-prediction, the Verlet step, and nfib of the benchmark).  Without it, evali
+with nothing compiled the interpreter was 3 to 10 % slower in Chromium (in
+three programs of a benchmark, nfib among them).  Without it, evali
 has 8,357 bytes and 17 locals, and the interpreter runs at the speed of a
 build without WANT_JIT_WASM.  After a change that can reach evali, check the
 size and the locals of evali in a browser_jit build with -optc
