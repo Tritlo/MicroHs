@@ -11,6 +11,7 @@ import Control.Exception
 import Data.Bits
 import Data.ByteString(ByteString, pack)
 import Data.Int
+import Data.IORef
 import Data.Word
 import GHC.Wasm.Prim
 import Mhs.Compile
@@ -439,6 +440,76 @@ argRec n = if n <= 0 then 0 else 1 + argRec (predAlloc n)
 predAlloc :: Int -> Int
 predAlloc n = length (replicate (n - 1) ())
 
+-- The force of a lazy let of a call of another compiled function with all
+-- its arguments is a direct call of it (Note [Direct calls at the force of a
+-- lazy let] in jit.c).  letStep is a self loop, compiled before the functions
+-- that call it.  Each let is lazy: the first branch does not use it.  And
+-- each let has two uses, so that the front end keeps it.  In letForce the
+-- list between the let and the force allocates in compiled code, so under
+-- +RTS -jgc collections come between them.
+letStep :: Int -> Int -> Int
+letStep a b = if b <= 0 then a else letStep (a + 3) (b - 1)
+letForce :: Int -> Int
+letForce n =
+  let t = letStep n 5
+  in  if n > 1000 then 0 else length [n, n + 1, n + 2] + t * t
+
+-- The force with seq of a let whose value is a constructor with three
+-- fields: the callee leaves its spine, and the helper continues from the node
+-- of the let.
+letTri :: Int -> Int -> (Int, Int, Int)
+letTri a b = if b <= 0 then (a, a + 1, a + 2) else letTri (a + 2) (b - 1)
+letSeq :: Int -> Int
+letSeq n =
+  let t = letTri n 4
+  in  if n > 1000 then 0 else t `seq` case t of (x, y, z) -> x + y * z
+
+-- k forces the thunk of the let first, and the force in letFirst then finds
+-- a value, or an indirection to one.  k runs in the evaluator (kI), or it is
+-- compiled (kC).
+letFirst :: (Int -> Int) -> Int -> Int
+letFirst k n =
+  let t = letStep n 5
+  in  if n > 1000 then 0 else k t + t
+letOne :: Int -> Int
+letOne x = x `seq` 1
+checkLetFirst :: IO (IO ())
+checkLetFirst = do
+  let kI x = x `seq` 2
+      run h k = mapM (tryShow . h k) [3, 2000]
+  r <- run letFirst kI
+  s <- run letFirst letOne
+  let g = compile letFirst
+      kC = compile letOne
+  return $ do
+    a <- run g kI
+    b <- run g kC
+    putStrLn $ "letFirst: " ++ unwords (r ++ s) ++ (if a ++ b == r ++ s then "" else "  compiled: " ++ unwords (a ++ b))
+
+-- The callee raises for 7.  k keeps the thunk of the let before the force,
+-- and after the handler a second evaluation of the same thunk raises again.
+-- For 8 the thunk has a value.
+letBoom :: Int -> Int -> Int
+letBoom a b = if a == 7 then error "seven" else if b <= 0 then a else letBoom a (b - 1)
+letRaise :: (Int -> ()) -> Int -> Int
+letRaise k n =
+  let t = letBoom n 3
+  in  if n > 1000 then 0 else k t `seq` 1 + t
+checkLetRaise :: IO (IO ())
+checkLetRaise = do
+  ref <- newIORef 0
+  let keep x = unsafePerformIO (writeIORef ref x)
+      run h = fmap concat $ mapM (\ n -> do
+                a <- tryShow (h keep n)
+                t <- readIORef ref
+                b <- tryShow t
+                return [a, b]) [7, 8]
+  r <- run letRaise
+  let g = compile letRaise
+  return $ do
+    c <- run g
+    putStrLn $ "letRaise: " ++ unwords r ++ (if c == r then "" else "  compiled: " ++ unwords c)
+
 checkDecl :: IO (IO ())
 checkDecl = do
   a <- primArrAlloc 8 (0 :: Int)
@@ -534,6 +605,10 @@ main = do
     , check "deepRec" deepRec [5000]
     , checkDeepThrow
     , check "argRec" argRec [60]
+    , check "letForce" letForce [4, 2000]
+    , check "letSeq" letSeq [4, 2000]
+    , checkLetFirst
+    , checkLetRaise
     , checkDecl
     , check2 "ccall" ccall [(3, 4), (1, 1)]
     , check "ccallF" ccallF [0.5]

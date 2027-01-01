@@ -525,6 +525,8 @@ struct jc_env {
   int            ix;
   int            lbl;           /* join label for JN_JOIN */
   NODEPTR        ref;
+  NODEPTR        callee;        /* JN_DIRECT of a lazy let: its thunk applies callee to */
+  int            nargs;         /*   nargs arguments, or callee is 0; see jc_let_callee */
 };
 
 struct jc_def { int var; struct jc_exp *exp; NODEPTR orig; };  /* orig is its node in the graph */
@@ -1749,6 +1751,8 @@ jc_bind(struct jc_env *env, int v, int kind, int ix, bool ev)
   e->kind = (uint8_t)kind;
   e->ix = ix;
   e->ev = ev;
+  e->callee.node_bits = 0;
+  e->nargs = 0;
   return e;
 }
 
@@ -2080,6 +2084,51 @@ jc_unwrap_boxed_id(struct jc_env *env, struct jc_exp *e)
       (inner->kind == JE_LIT || (inner->kind == JE_VAR && jc_is_evaluated(env, inner->var))))
     return inner;
   return e;
+}
+
+/* The compiled function that the variable v names, if it exists when this
+ * function is compiled, else a node with bits 0.  A forwarding stub that does
+ * not know its function yet (jc_mkstub) would only return to the helper, so
+ * it is not one.  See Note [Direct calls of compiled code] in jit_wasm.c. */
+static NODEPTR
+jc_known_jit(struct jc_env *env, int v)
+{
+  struct jc_env *ve = jc_lookup(env, v);
+  if (ve && ve->kind == JN_REF && !is_VIRT(ve->ref) && FUN(ve->ref).node_bits == MK_DATA_TAG(D_JIT) &&
+      !(JIT(ve->ref)->jd_nrefs == 1 && JIT(ve->ref)->jd_refs[0].node_bits == combI.node_bits))
+    return ve->ref;
+  return (NODEPTR){ .node_bits = 0 };
+}
+
+/* On WebAssembly, record in le, the entry of a lazy let with the right side e,
+ * that its thunk is an application of a compiled function that exists now.
+ * See Note [Direct calls at the force of a lazy let]. */
+static void
+jc_let_callee(struct jc_env *env, struct jc_exp *e, struct jc_env *le)
+{
+  int n;
+  struct jc_exp *h = jc_head(jc_unwrap_boxed_id(env, e), &n);
+  if (!JC_WASM_BLOCKS || n == 0 || h->kind != JE_VAR)
+    return;
+  NODEPTR f = jc_known_jit(env, h->var);
+  if (f.node_bits && n <= (int)JIT(f)->jd_arity) {
+    le->callee = f;
+    le->nargs = n;
+  }
+}
+
+/* On WebAssembly, give the force k, at depth, of the variable v the compiled
+ * function to call if v is a lazy let whose thunk applies it to all its
+ * arguments.  See Note [Direct calls at the force of a lazy let]. */
+static void
+jc_let_force(struct jc_env *v, struct jc_block *k, int depth)
+{
+  if (!JC_WASM_BLOCKS || v->kind != JN_DIRECT || !v->callee.node_bits ||
+      v->nargs != (int)JIT(v->callee)->jd_arity)
+    return;
+  k->imm = v->callee.node_bits;
+  (void)jc_add_ref(v->callee);  /* keeps the callee alive, see Note [Direct calls of compiled code] */
+  jc_note_depth(depth + v->nargs);      /* JI_CALL_JIT pushes the spine */
 }
 
 /* True if a JP_DIV primitive p with divisor b can never raise DivideByZero
@@ -2645,6 +2694,7 @@ jc_seq_arg(int arity, int depth, struct jc_env *env, struct jc_exp *x)
       b->l1 = jc_fresh_lbl();
       b->l2 = depth;
       b->l3 = jc_cg.cpush;
+      jc_let_force(v, b, depth);
       return jc_mark_evaluated(x->var, env);
     }
   }
@@ -2849,6 +2899,7 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
       k->l2 = depth;
       k->l3 = jc_cg.cpush;
       k->var = e->var;
+      jc_let_force(v, k, depth);
       jc_cg.r0_var = e->var;
       return jc_mark_evaluated(e->var, env);
     }
@@ -3650,16 +3701,12 @@ jc_direct_callee(struct jc_env *env, struct jc_exp *e, struct jc_block *k)
     k->l2 = n;
     return;
   }
-  struct jc_env *ve = jc_lookup(env, h->var);
-  /* A forwarding stub that does not know its function yet (jc_mkstub) would
-   * only return to the helper: leave that call to the helper. */
-  if (ve && ve->kind == JN_REF && !is_VIRT(ve->ref) && FUN(ve->ref).node_bits == MK_DATA_TAG(D_JIT) &&
-      (int)JIT(ve->ref)->jd_arity == n &&
-      !(JIT(ve->ref)->jd_nrefs == 1 && JIT(ve->ref)->jd_refs[0].node_bits == combI.node_bits)) {
+  NODEPTR f = jc_known_jit(env, h->var);
+  if (f.node_bits && (int)JIT(f)->jd_arity == n) {
     k->l3 = 2;
     k->l2 = n;
-    k->imm = ve->ref.node_bits;
-    (void)jc_add_ref(ve->ref);  /* keeps the callee alive, see Note [Direct calls of compiled code] */
+    k->imm = f.node_bits;
+    (void)jc_add_ref(f);        /* keeps the callee alive, see Note [Direct calls of compiled code] */
   }
 }
 
@@ -3922,6 +3969,7 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
             k->l2 = depth;
             k->l3 = jc_cg.cpush;
             k->var = inner->var;
+            jc_let_force(v, k, depth);
             env = jc_mark_evaluated(inner->var, env);
           } else if (jc_cg.r0_var == inner->var) {
             jc_cg.r0_var = e->var;
@@ -3968,8 +4016,9 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
         jc_emit(JB_LET1)->var = e->var;
         jc_to_r0(arity, depth, env, e->a);
         jc_emit_r(JB_PUSH, JR_R0);
-        jc_tail(loop, arity, depth + 1, jc_bind(env, e->var, JN_DIRECT, depth,
-                                                jc_is_whnf(e->a) || jc_computed(env, e->a)), e->b);
+        struct jc_env *le = jc_bind(env, e->var, JN_DIRECT, depth, jc_is_whnf(e->a) || jc_computed(env, e->a));
+        jc_let_callee(env, e->a, le);
+        jc_tail(loop, arity, depth + 1, le, e->b);
       }
     }
     return;
@@ -4496,6 +4545,86 @@ jc_x_whnf_check(int lslow, int ldone)
   I_BCOND(JC_LS, ldone);
 }
 
+/* Note [Direct calls at the force of a lazy let]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+On WebAssembly, the force of a lazy let (JB_EVAL_UNBOX_DIRECT, JB_SEQ_DIRECT)
+evaluates the thunk of the let with a direct call of compiled code
+(JI_CALL_JIT, see Note [Direct calls of compiled code] in jit_wasm.c) when
+the thunk is an application of a known compiled function to all its
+arguments.  Else the helper evaluates it, as before.
+
+The front end only selects the function.  At the let, jc_let_callee records
+that the right side applies a compiled function f that exists now to n
+arguments.  At a force, jc_let_force puts f in imm of the block if n is the
+arity of f, and adds the arity to the depth of the force, because
+JI_CALL_JIT pushes the spine without a check.  The force of a let of a call
+of the function itself uses the helper: the code does not have the node of
+the function as a constant.  No force in the game's prediction needs it.
+
+The node in the slot can be different at the force from the node that the
+let made:
+  * Other code, compiled or the evaluator, evaluated it.  Then it is a value
+    node or an indirection, which have a data tag.
+  * A collection changed it.  The collector does not move a cell, and no rule
+    of gc_reduce matches an application whose head is a D_JIT node.  But an
+    indirection that it removes can change a field.
+  * It is under evaluation.  This target has no blackhole, so it is still an
+    application: of f, or of the function of a later tail call.
+So the force examines the node again, immediately before the call
+(jc_x_force_let).  From the node, the arity of f times: the node must be a
+pointer to a cell (bit 1 is 0), and the function field of the cell must be a
+pointer (bit 0 is 0), which is the next node.  The last node must be f.
+Else the helper evaluates the node.  The check has loads, tests, and
+branches only, and JI_CALL_JIT pushes the spine after it with no call and
+no allocation between them.  So when the call starts, the node is the
+application of f to all its arguments, and the call does for it what the
+D_JIT case of the evaluator does.  A node under evaluation that passes the
+check is a thunk that needs its own value: the helper does not end for it
+either, and the depth guard of JI_CALL_JIT limits the nested calls.
+
+The redex of the call is the outermost cell of the spine, which is the node
+of the let.  So the callee updates that node as the evaluator does: an exit
+with a value writes the value into it (JB_RETURN_VALUE, JB_SETIND_REDEX,
+JB_RETURN_COMPACT2), and another exit makes it an application with the same
+value, from which the helper continues (JI_CALL_JIT).  An exception unwinds
+through the call as through other direct calls, and leaves the node an
+application with the same value, which a later force evaluates again.
+After the call the force stores R0 in the slot, as after the helper. */
+
+/* R0 := the value of the node R0 of the lazy let of the force b: on
+ * WebAssembly a direct call if b has a compiled function, else the helper.
+ * See Note [Direct calls at the force of a lazy let]. */
+static void
+jc_x_force_let(const struct jc_block *b, int resume_insn, int flags)
+{
+  if (!jc_wasm || !b->imm) {
+    jc_x_jit_evala(resume_insn, b->l2, b->l3, flags);
+    return;
+  }
+  NODEPTR f = { .node_bits = (tag_t)b->imm };
+  int n = (int)JIT(f)->jd_arity;
+  int lhelp = jc_fresh_lbl();
+  int ldone = jc_fresh_lbl();
+  I_MOV(JR_T0, JR_R0);
+  for (int k = 0; k < n; k++) {
+    jc_i2imm(JI_TBNZW, JR_T0, 0, lhelp, 1);     /* not a pointer to a cell */
+    I_LOAD(JR_T0, JR_T0, 0);
+    jc_i2imm(JI_TBNZW, JR_T0, 0, lhelp, 0);     /* a data tag, not an application */
+  }
+  jc_li(JR_T1, b->imm, "callee");
+  I_CMP(JR_T0, JR_T1);
+  I_BCOND(JC_NE, lhelp);
+  struct jc_insn *ci = jc_insn(JI_CALL_JIT);
+  ci->a = (uint8_t)n;
+  ci->imm = -1;
+  ci->imm64 = (uint64_t)(uintptr_t)JIT(f)->jd_code;
+  ci->cmt = "let";
+  I_B(ldone);
+  I_LABEL(lhelp);
+  jc_x_jit_evala(resume_insn, b->l2, b->l3, flags);
+  I_LABEL(ldone);
+}
+
 static void
 jc_expand(struct jc_block *b)
 {
@@ -4828,7 +4957,7 @@ jc_expand(struct jc_block *b)
     I_BCOND(JC_EQ, ldone);
     I_LABEL(lslow);
     int r_insn = jc_ninsns;
-    jc_x_jit_evala(r_insn, b->l2, b->l3, 0);
+    jc_x_force_let(b, r_insn, 0);
     I_STORE(JR_R0, JR_STK, a * WORD);
     I_LABEL(ldone);
     if (!b->l1)
@@ -5097,7 +5226,7 @@ jc_expand(struct jc_block *b)
     I_LABEL(lslow);
     int r_insn = jc_ninsns;
     I_CPUSH(JR_STK);
-    jc_x_jit_evala(r_insn, b->l2, b->l3, JSF_SAVED_STK);
+    jc_x_force_let(b, r_insn, JSF_SAVED_STK);
     I_CPOP(JR_T1);
     I_CMP(JR_STK, JR_T1);
     I_BCOND(JC_EQ, b->l1);

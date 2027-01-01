@@ -119,14 +119,16 @@ counts the reduction, and calls the f of the function directly, with the
 stack pointer before the spine as base.  It keeps the rules of the D_JIT
 case: below the depth guard (jit_depth, JIT_WASM_MAX_DEPTH) and with the
 slice not used up, else it calls the helper; compiled code runs only inside
-a callback; and the front end emits it only with all the arguments.  It
-increments jit_depth and num_jit_calls, and decrements jit_depth after the
-call.  If the function returns a value node (a data tag of D_INT to D_WEAK,
-or a compact constructor) with nothing left on the stack, that is the
-value.  Otherwise the evaluation goes on in the helper, from the root of
-what is on the stack above base, as jit_wasm_eval does.  Only the registers
-of the evaluator and R0 live across a nested evaluation, so the
-temporaries are free here.
+a callback; and the front end emits it only with all the arguments.  The
+application is new, or it is the thunk of a lazy let, which the code
+examines first (see Note [Direct calls at the force of a lazy let] in
+jit.c).  It increments jit_depth and num_jit_calls, and decrements
+jit_depth after the call.  If the function returns a value node (a data
+tag of D_INT to D_WEAK, or a compact constructor) with nothing left on the
+stack, that is the value.  Otherwise the evaluation goes on in the helper,
+from the root of what is on the stack above base, as jit_wasm_eval does.
+Only the registers of the evaluator and R0 live across a nested evaluation,
+so the temporaries are free here.
 
 Binding.  The callee is the function itself (a call of its own f), or a
 compiled function that exists when this one is compiled: its f is an import
@@ -144,7 +146,8 @@ descriptor, jit_code_free gives the table slot back, but the caller still
 calls that f, and the callee reads its references from freed memory.  So
 the callee's descriptor must live as long as the caller's.  The front end
 puts the callee's D_JIT node in the references of the caller (jd_refs):
-jc_direct_callee for a direct call, jc_tail_app (JTK_JIT) for a tail call.
+jc_direct_callee for a direct call, jc_let_force for the force of a lazy
+let, and jc_tail_app (JTK_JIT) for a tail call.
 The collector marks the references of each D_JIT node that it keeps, and
 it frees a descriptor only with its node.  A D_JIT node is a value, so no
 reduction overwrites it.  So while the caller's node lives, the callee's
