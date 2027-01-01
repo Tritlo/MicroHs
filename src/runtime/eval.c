@@ -5146,10 +5146,8 @@ sample_hot(struct engine *eng, struct sample_entry *e)
 #if WANT_JIT
   /* Version 1 of the WebAssembly JIT compiles only at an explicit compile:
    * outside a callback compiled code does not run, so its original graph
-   * stays hot, and +RTS -j would compile it again and again.  The test is at
-   * compile time, so the code of jit_hot is also not in evali, which reaches
-   * sample_hot from the end of a slice.  With that code, evali was 5 % bigger
-   * and the interpreter 3 to 7 % slower in Chromium, with nothing compiled. */
+   * stays hot, and +RTS -j would compile it again and again.  The test must
+   * stay a compile-time one: see Note [What stays out of evali]. */
   if (jit_auto && !WANT_JIT_WASM)
     jit_hot(eng, e);
 #else
@@ -10949,7 +10947,8 @@ arity_virt(struct engine *eng, NODEPTR h)
 /*****************************************************************************/
 /* The helpers, which a module imports.  Compiled code writes its state (the
  * stack pointer, the slice, and the run of free cells) to eng before it calls
- * one, and reads it again after the call. */
+ * one, and reads it again after the call.  evali does not call them: see
+ * Note [What stays out of evali]. */
 
 /* Note [Roots of a nested evaluation]
    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -14445,6 +14444,29 @@ static struct prim_res (* const volatile evalprimret_p)(struct engine *, NODEPTR
 #undef REG
 #define REG(f) f
 
+/* Note [What stays out of evali]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+evali is the loop of the interpreter.  Code that the loop never runs can
+still make it slower: V8 compiles evali as one function, and more code and
+more locals in it give slower code for all of it.  With WANT_JIT_WASM the
+D_JIT case is small (the scope test, the call of jd_code, and the counters),
+and these stay out of evali:
+  * jit_hot, the compile of +RTS -j.  evali calls slice_end at the end of a
+    slice, and slice_end, sample_node and sample_hot are inlined into it.
+    sample_hot calls jit_hot only when WANT_JIT_WASM is 0, and the test is at
+    compile time, so the code of jit_hot is not in evali.
+  * the helpers of compiled code (jit_wasm_eval, jit_wasm_alloc1,
+    jit_wasm_raise).  Compiled code calls them through the table, and evali
+    does not call them.
+When the code of jit_hot was in evali, evali in the browser_jit binary had
+8,779 bytes and 19 locals, against 8,313 and 17 without WANT_JIT_WASM, and
+with nothing compiled the interpreter was 3 to 10 % slower in Chromium (the
+prediction, the Verlet step, and nfib of the benchmark).  Without it, evali
+has 8,357 bytes and 17 locals, and the interpreter runs at the speed of a
+build without WANT_JIT_WASM.  After a change that can reach evali, check the
+size and the locals of evali in a browser_jit build with -optc
+--profiling-funcs. */
+
 /* Evaluate a node, returns when the node is in WHNF. */
 NODEPTR
 evali(struct engine *eng, NODEPTR an)
@@ -14620,7 +14642,8 @@ evali(struct engine *eng, NODEPTR an)
   case D_JIT:
 #if WANT_JIT_WASM
     {
-      /* See Note [The WebAssembly JIT] in jit_wasm.c. */
+      /* See Note [The WebAssembly JIT] in jit_wasm.c, and keep this case
+       * small: see Note [What stays out of evali]. */
       struct jit_desc *jd = JIT(n);
       if (STACK_ABOVE(stk) < (stackptr_t)jd->jd_arity)
         RET;                    /* a partial application */
