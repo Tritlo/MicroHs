@@ -21,7 +21,8 @@ import Primitives(IOArray, AnyType, primArrAlloc, primArrRead, primArrWrite,
                   primFloatFromInt, primFloatFromWord, primFloatFromInt64, primFloatToInt,
                   primFloatToDouble, primDoubleToFloat,
                   primIntToInt64, primInt64ToInt, primWordToWord64, primWord64ToWord,
-                  primWord64ToDoubleRaw, primWord64FromDoubleRaw, primWordToFloatRaw, primWordFromFloatRaw)
+                  primWord64ToDoubleRaw, primWord64FromDoubleRaw, primWordToFloatRaw, primWordFromFloatRaw,
+                  primIntSubR, primWordSubR, primInt64SubR, primWord64SubR)
 import System.IO.Unsafe(unsafePerformIO)
 import System.Mem(performGC)
 import Unsafe.Coerce(unsafeCoerce)
@@ -647,6 +648,45 @@ arrWriteLazy a n = do
   y <- primArrRead a 2
   return (x + y)
 
+-- subtract x y is y - x (T_SUBR, T_USUBR, T_SUBR64, T_USUBR64).  The code
+-- computes it as a subtraction with the operands swapped, and the argument of
+-- the self loop of subLoop is a value, not a thunk.  The printed values do
+-- not depend on the size of an Int or a Word, and the accumulator of subLoop
+-- is strict, so that no long chain of thunks is evaluated.
+subR :: Int -> Int -> Int
+subR x y = 1 + primIntSubR x y
+
+subRW :: Word -> Word -> Word
+subRW x y = 1 + primWordSubR x y
+
+subR64 :: Int64 -> Int64 -> Int64
+subR64 x y = 1 + primInt64SubR x y
+
+subRW64 :: Word64 -> Word64 -> Word64
+subRW64 x y = 1 + primWord64SubR x y
+
+subLoop :: Int -> Int -> Int
+subLoop n acc = if n == 0 then acc else let a = acc + n in a `seq` subLoop (primIntSubR 1 n) a
+
+testSubtract :: IO ()
+testSubtract = do
+  let is = [minBound, -3, 0, 10, maxBound] :: [Int]
+      ws = [0, 1, 3, maxBound] :: [Word]
+      i64s = [minBound, -3, 0, 10, maxBound] :: [Int64]
+      w64s = [0, 1, 3, maxBound] :: [Word64]
+  print (subR 3 10, subRW 1 3, subR64 3 10, subRW64 3 1, subLoop 100 5)
+  cR <- compileIO subR
+  cRW <- compileIO subRW
+  cR64 <- compileIO subR64
+  cRW64 <- compileIO subRW64
+  cLoop <- compileIO subLoop
+  print (cR 3 10, cRW 1 3, cR64 3 10, cRW64 3 1, cLoop 100 5)
+  print ( [ cR x y | x <- is, y <- is ] == [ subR x y | x <- is, y <- is ]
+        , [ cRW x y | x <- ws, y <- ws ] == [ subRW x y | x <- ws, y <- ws ]
+        , [ cR64 x y | x <- i64s, y <- i64s ] == [ subR64 x y | x <- i64s, y <- i64s ]
+        , [ cRW64 x y | x <- w64s, y <- w64s ] == [ subRW64 x y | x <- w64s, y <- w64s ]
+        , cLoop 100000 0 == subLoop 100000 0 )
+
 testArrAndCase :: IO ()
 testArrAndCase = do
   a1 <- primArrAlloc 8 (1 :: Int)
@@ -874,6 +914,8 @@ main = do
   testBitOps
   -- Commuted case/app, nested case elimination, and open-coded A.read/A.write.
   testArrAndCase
+  -- subtract and its variants in compiled code.
+  testSubtract
   -- A compiled loop is preempted.
   spin' <- compileIO spinTo
   tid <- forkIO (void (evaluate (spin' (-1) 0)))
