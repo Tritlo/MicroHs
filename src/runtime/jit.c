@@ -3726,19 +3726,19 @@ jc_direct_callee(struct jc_env *env, struct jc_exp *e, struct jc_block *k)
 
 /* Note [A comparison in tail position]
    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-On WebAssembly (JC_WASM_BLOCKS), a comparison of two unboxed values (JP_CMP)
-in tail position is compiled.  Its operands are evaluated and compared
-(jc_emit_cmp), and the function returns combFalse or combTrue: the redex
-becomes an indirection to it (JB_SETIND_REDEX), and the exit is JH_RET.  A
-3-way comparison (JP_ORD) returns its Ordering in the same way.  Before, the
-comparison was built as an application and returned to the evaluator
-(JTK_TOP), which evaluated the operands and compared them.
+A comparison of two unboxed values (JP_CMP) in tail position is compiled.
+Its operands are evaluated and compared (jc_emit_cmp), and the function
+returns combFalse or combTrue: the redex becomes an indirection to it
+(JB_SETIND_REDEX), and the exit is JH_RET.  A 3-way comparison (JP_ORD)
+returns its Ordering in the same way.  Before, the comparison was built as
+an application and returned to the evaluator (JTK_TOP), which evaluated the
+operands and compared them.
 
 The comparison is the one that a case on a comparison compiles: the same
 primitives, the operands evaluated by jc_emit_cmp in the same order (it also
 makes a direct call for an operand that applies a known compiled function),
 and the same condition code, flipped when jc_emit_cmp moves a literal to the
-right.  The native back ends keep the return to the evaluator. */
+right. */
 
 /* Compile an expression in tail position: its value is the value of the function. */
 static void
@@ -4189,7 +4189,7 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
       }
       return;
     }
-    if (JC_WASM_BLOCKS && jc_prim2(e, &op, &a, &b) && (p = jc_prim(op)).cls == JP_CMP) {
+    if (jc_prim2(e, &op, &a, &b) && (p = jc_prim(op)).cls == JP_CMP) {
       /* A comparison returns its Bool, as a 3-way comparison returns its
        * Ordering below.  See Note [A comparison in tail position]. */
       bool swapped;
